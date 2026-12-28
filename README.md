@@ -6,7 +6,8 @@ Command-line tool for:
   [`draft-barrett-domain-set-00`](https://datatracker.ietf.org/doc/html/draft-barrett-domain-set-00)
   (10 December 2026)
 - Domain Affiliation Confirmation (DAC),
-  [`draft-manelidis-dnsop-domain-affiliation-01`](https://datatracker.ietf.org/doc/draft-manelidis-dnsop-domain-affiliation/)
+  [`draft-manelidis-dnsop-domain-affiliation-01`](https://datatracker.ietf.org/doc/html/draft-manelidis-dnsop-domain-affiliation-01)
+  (31 October 2026)
 
 Both protocols are defined in experimental individual Internet-Drafts.
 Neither draft is an adopted Working Group draft or an RFC.
