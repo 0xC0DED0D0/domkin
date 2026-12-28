@@ -1,12 +1,15 @@
 # domkin
 
-**Experimental** command-line tool for:
+Command-line tool for:
 
-- the Domain Set Discovery Protocol (DSDP) defined in
+- Domain Set Discovery Protocol (DSDP),
   [`draft-barrett-domain-set-00`](https://datatracker.ietf.org/doc/html/draft-barrett-domain-set-00)
   (10 December 2026)
-- Domain Affiliation Confirmation (DAC), **experimental**,
+- Domain Affiliation Confirmation (DAC),
   [`draft-manelidis-dnsop-domain-affiliation-01`](https://datatracker.ietf.org/doc/draft-manelidis-dnsop-domain-affiliation/)
+
+Both protocols are defined in experimental individual Internet-Drafts.
+Neither draft is an adopted Working Group draft or an RFC.
 
 domkin generates `_domain-set` and `_affiliation` DNS TXT records, Domain Set
 Manifests, and HTTPS DAC confirmations, and verifies publications. It never
@@ -52,6 +55,9 @@ domkin dac lookup ...
 
 Examples below use RFC 2606 names (`example.com`, `example.org`, `example.net`)
 and the draft DAC example names (`bank.example`, `embank.example`).
+
+DSDP support implements `draft-barrett-domain-set-00`, an experimental
+individual Internet-Draft.
 
 ### Generate TXT records
 
@@ -136,10 +142,11 @@ Verification follows Section 6 of the draft:
 Exit code 0 means every evaluated link is `confirmed`, or a single-domain
 `complete=yes` publication is valid and authenticated.
 
-## Domain Affiliation Confirmation (experimental)
+## Domain Affiliation Confirmation
 
-DAC support implements `draft-manelidis-dnsop-domain-affiliation-01`. The
-affiliated domain publishes a claim at `_affiliation.<affiliated>`. The
+DAC support implements `draft-manelidis-dnsop-domain-affiliation-01`, an
+experimental individual Internet-Draft. The affiliated domain publishes a
+claim at `_affiliation.<affiliated>`. The
 confirming domain publishes a marker at `_affiliation.<confirming>` and a
 confirmation either in DNS at `<token>._affiliation.<confirming>` or over
 HTTPS at `https://<confirming>/.well-known/affiliation/<token>`.
@@ -192,8 +199,8 @@ domkin/
   comments.py
   output.py
   dnslookup.py
-  domain_set/     # DSDP
-  dac/            # DAC (experimental, draft-manelidis-dnsop-domain-affiliation-01)
+  domain_set/     # DSDP (draft-barrett-domain-set-00)
+  dac/            # DAC (draft-manelidis-dnsop-domain-affiliation-01)
 ```
 
 ## License

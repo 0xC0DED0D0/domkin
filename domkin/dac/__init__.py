@@ -1,1 +1,1 @@
-"""Domain Affiliation Confirmation (experimental, draft-manelidis-dnsop-domain-affiliation-01)."""
+"""Domain Affiliation Confirmation (draft-manelidis-dnsop-domain-affiliation-01)."""

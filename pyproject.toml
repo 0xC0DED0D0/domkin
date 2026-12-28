@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "domkin"
-version = "0.2.0"
-description = "Experimental CLI for DSDP and Domain Affiliation Confirmation (DAC)"
+version = "0.2.1"
+description = "CLI for DSDP and DAC experimental individual Internet-Drafts"
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.10"

@@ -1,3 +1,3 @@
-"""domkin: experimental DSDP and DAC tooling."""
+"""domkin: DSDP and DAC tooling for experimental individual Internet-Drafts."""
 
-__version__ = "0.2.0"
+__version__ = "0.2.1"

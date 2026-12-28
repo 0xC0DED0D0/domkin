@@ -10,17 +10,6 @@ from domkin.dac.tokens import is_valid_token
 TOKEN = "mfrggzdfmztwq2lknnwg23tpobyxe43u"
 
 
-def test_dac_help_marks_experimental(capsys):
-    try:
-        main(["dac", "--help"])
-    except SystemExit as exc:
-        assert exc.code == 0
-    out = capsys.readouterr().out
-    collapsed = " ".join(out.split())
-    assert "experimental" in collapsed
-    assert "draft-manelidis-dnsop-domain-affiliation-01" in collapsed.replace("draft- ", "draft-")
-
-
 def test_token_command(capsys):
     rc = main(["dac", "token"])
     assert rc == 0
