@@ -22,6 +22,7 @@ class DnsRecord:
     value: str
     comment: str | None = None
     domain: str = ""
+    stem: str = ""
 
     @property
     def owner(self) -> str:
@@ -140,8 +141,12 @@ def write_output(
         directory.mkdir(parents=True, exist_ok=True)
         suffix = {"bind": "zone", "csv": "csv", "json": "json"}[fmt]
         for record in records:
-            name = record.domain or record.owner.rstrip(".")
-            path = directory / f"_domain-set.{name}.{suffix}"
+            if record.stem:
+                filename = f"{record.stem}.{suffix}"
+            else:
+                name = record.domain or record.owner.rstrip(".")
+                filename = f"_domain-set.{name}.{suffix}"
+            path = directory / filename
             path.write_text(
                 render_records([record], fmt, include_comment=include_comment),
                 encoding="utf-8",

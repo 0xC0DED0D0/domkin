@@ -76,9 +76,7 @@ def validate_rel_value(value: str) -> str:
 def validate_digest(value: str) -> str:
     """Validate a ``digest=sha256:<unpadded-base64url>`` value."""
     if not isinstance(value, str) or not _DIGEST_RE.fullmatch(value):
-        raise DomainError(
-            "digest must be sha256: followed by 43 unpadded base64url characters"
-        )
+        raise DomainError("digest must be sha256: followed by 43 unpadded base64url characters")
     return value
 
 
@@ -118,9 +116,7 @@ def _validate_ascii_name(name: str, *, original: str, allow_tld: bool) -> None:
         raise DomainError(f"domain name has an empty label: {original!r}")
     labels = name.split(".")
     if not allow_tld and len(labels) < 2:
-        raise DomainError(
-            f"domain name is not a registrable domain or TLD label: {original!r}"
-        )
+        raise DomainError(f"domain name is not a registrable domain or TLD label: {original!r}")
     if allow_tld and len(labels) == 1:
         _validate_label(labels[0], original)
         return

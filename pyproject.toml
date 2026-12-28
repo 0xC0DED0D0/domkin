@@ -4,13 +4,13 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "domkin"
-version = "0.1.0"
-description = "Experimental CLI for the Domain Set Discovery Protocol (DSDP)"
+version = "0.2.0"
+description = "Experimental CLI for DSDP and Domain Affiliation Confirmation (DAC)"
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.10"
 authors = [{ name = "0xC0DED0D0" }]
-keywords = ["dns", "domain-set", "dsdp", "cli"]
+keywords = ["dns", "domain-set", "dsdp", "dac", "cli"]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Environment :: Console",

@@ -1,24 +1,26 @@
 # domkin
 
-**Experimental** command-line tool for the Domain Set Discovery Protocol
-(DSDP) defined in [`draft-barrett-domain-set-00`](https://datatracker.ietf.org/doc/html/draft-barrett-domain-set-00)
-(10 December 2026).
+**Experimental** command-line tool for:
 
-domkin generates `_domain-set` DNS TXT records and Domain Set Manifests, and
-verifies mutual attestation between domains. It never modifies DNS.
+- the Domain Set Discovery Protocol (DSDP) defined in
+  [`draft-barrett-domain-set-00`](https://datatracker.ietf.org/doc/html/draft-barrett-domain-set-00)
+  (10 December 2026)
+- Domain Affiliation Confirmation (DAC), **experimental**,
+  [`draft-manelidis-dnsop-domain-affiliation-01`](https://datatracker.ietf.org/doc/draft-manelidis-dnsop-domain-affiliation/)
 
-Domain Affiliation Confirmation (DAC, `draft-manelidis-dnsop-domain-affiliation-01`)
-is planned as a sibling subpackage (`domkin dac ...`) in a later release.
+domkin generates `_domain-set` and `_affiliation` DNS TXT records, Domain Set
+Manifests, and HTTPS DAC confirmations, and verifies publications. It never
+modifies DNS.
 
-This project implements an Internet-Draft. The draft may change, and this
-tool is not a production validator.
+This project implements Internet-Drafts. The drafts may change, and this tool
+is not a production validator.
 
 ## Requirements
 
 - Python 3.10 or later
 - Runtime dependency: `dnspython>=2.6`
 
-HTTP, TLS, JSON, and hashing use the Python standard library.
+HTTP, TLS, JSON, CSV, and token generation use the Python standard library.
 
 ## Install
 
@@ -32,6 +34,7 @@ Development extras:
 python3 -m pip install -e ".[dev]"
 pytest
 ruff check domkin tests
+ruff format --check domkin tests
 ```
 
 ## CLI
@@ -41,9 +44,14 @@ domkin domain-set generate ...
 domkin ds generate ...
 domkin domain-set manifest ...
 domkin domain-set verify ...
+domkin dac token
+domkin dac generate ...
+domkin dac verify ...
+domkin dac lookup ...
 ```
 
-Examples below use RFC 2606 names (`example.com`, `example.org`, `example.net`).
+Examples below use RFC 2606 names (`example.com`, `example.org`, `example.net`)
+and the draft DAC example names (`bank.example`, `embank.example`).
 
 ### Generate TXT records
 
@@ -128,6 +136,53 @@ Verification follows Section 6 of the draft:
 Exit code 0 means every evaluated link is `confirmed`, or a single-domain
 `complete=yes` publication is valid and authenticated.
 
+## Domain Affiliation Confirmation (experimental)
+
+DAC support implements `draft-manelidis-dnsop-domain-affiliation-01`. The
+affiliated domain publishes a claim at `_affiliation.<affiliated>`. The
+confirming domain publishes a marker at `_affiliation.<confirming>` and a
+confirmation either in DNS at `<token>._affiliation.<confirming>` or over
+HTTPS at `https://<confirming>/.well-known/affiliation/<token>`.
+
+### Token
+
+```bash
+domkin dac token
+```
+
+Tokens use at least 128 bits (160 by default) from a CSPRNG, encoded as
+unpadded lowercase base32 (Section 4.6).
+
+### Generate DAC records
+
+```bash
+domkin dac generate \
+  --confirming bank.example \
+  --affiliated embank.example \
+  --contact mailto:abuse@bank.example
+```
+
+Multiple `--affiliated` domains receive distinct tokens. `--token` is accepted
+only with a single affiliated domain. Optional tags: `--rel same-entity|third-party`,
+`--scope subtree`, `--expires YYYY-MM-DD`, `--mode test|enforce`, `--channel dns|https`,
+and `--report-uri`. `--https-dir` / `--https-file` writes HTTPS confirmation
+files. `--format`, `--output`, `--outdir`, `--ttl`, `--cf-comments`, and
+`--comment-lang en|sv` work as for domain-set. DAC Cloudflare comments use the
+`[info/dac]` prefix.
+
+### Verify and lookup
+
+```bash
+domkin dac verify embank.example
+domkin dac verify embank.example --confirming bank.example --json
+domkin dac lookup bank.example
+```
+
+Verification follows Section 6, including the HTTPS channel and the Section 6.5
+authentication values `dnssec`, `webpki`, and `dnssec+webpki`. `--no-https`
+disables HTTPS. Results are `confirmed`, `not-confirmed`, `none`, `temperror`,
+or `permerror`. Exit code 0 means `confirmed`.
+
 ## Package layout
 
 ```text
@@ -137,8 +192,8 @@ domkin/
   comments.py
   output.py
   dnslookup.py
-  domain_set/     # DSDP (this release)
-  dac/            # reserved for Domain Affiliation Confirmation
+  domain_set/     # DSDP
+  dac/            # DAC (experimental, draft-manelidis-dnsop-domain-affiliation-01)
 ```
 
 ## License

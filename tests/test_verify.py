@@ -225,10 +225,7 @@ def test_digest_mismatch_warning_not_permerror():
         {
             "_domain-set.example.com.": txt_ok(
                 "_domain-set.example.com.",
-                [
-                    "v=domainset1; uri=https://example.com/.well-known/domain-set; digest="
-                    + bad
-                ],
+                ["v=domainset1; uri=https://example.com/.well-known/domain-set; digest=" + bad],
                 dnssec=True,
             ),
             "_domain-set.example.org.": txt_ok(
@@ -539,10 +536,7 @@ def test_digest_mismatch_on_non_json_body_is_warning():
         {
             "_domain-set.example.com.": txt_ok(
                 "_domain-set.example.com.",
-                [
-                    "v=domainset1; uri=https://example.com/.well-known/domain-set; digest="
-                    + bad
-                ],
+                ["v=domainset1; uri=https://example.com/.well-known/domain-set; digest=" + bad],
                 dnssec=True,
             ),
             "_domain-set.example.org.": txt_ok(
