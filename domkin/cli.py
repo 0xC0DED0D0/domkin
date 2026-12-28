@@ -50,8 +50,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="domkin",
         description=(
-            "Experimental Domain Set Discovery Protocol (DSDP) and "
-            "Domain Affiliation Confirmation (DAC) CLI"
+            "CLI for Domain Set Discovery Protocol (DSDP) and "
+            "Domain Affiliation Confirmation (DAC). Both protocols are "
+            "defined in experimental individual Internet-Drafts."
         ),
     )
     parser.add_argument("--version", action="version", version=f"domkin {__version__}")
@@ -60,7 +61,11 @@ def build_parser() -> argparse.ArgumentParser:
     domain_set = sub.add_parser(
         "domain-set",
         aliases=["ds"],
-        help="Domain Set Discovery Protocol commands",
+        help="Domain Set Discovery Protocol (DSDP) commands",
+        description=(
+            "Domain Set Discovery Protocol (DSDP) commands. "
+            "Experimental individual Internet-Draft draft-barrett-domain-set-00."
+        ),
     )
     ds_sub = domain_set.add_subparsers(dest="ds_command")
 
@@ -80,20 +85,18 @@ def build_parser() -> argparse.ArgumentParser:
 
     dac = sub.add_parser(
         "dac",
-        help=(
-            "Domain Affiliation Confirmation commands "
-            "(experimental, draft-manelidis-dnsop-domain-affiliation-01)"
-        ),
+        help="Domain Affiliation Confirmation (DAC) commands",
         description=(
-            "Domain Affiliation Confirmation commands "
-            "(experimental, draft-manelidis-dnsop-domain-affiliation-01)"
+            "Domain Affiliation Confirmation (DAC) commands. "
+            "Experimental individual Internet-Draft "
+            "draft-manelidis-dnsop-domain-affiliation-01."
         ),
     )
     dac_sub = dac.add_subparsers(dest="dac_command")
 
     dac_token = dac_sub.add_parser(
         "token",
-        help=("Generate a DAC token (experimental, draft-manelidis-dnsop-domain-affiliation-01)"),
+        help="Generate a DAC token",
     )
     dac_token.add_argument(
         "--bits",
@@ -105,28 +108,21 @@ def build_parser() -> argparse.ArgumentParser:
 
     dac_generate = dac_sub.add_parser(
         "generate",
-        help=(
-            "Generate DAC TXT records (experimental, draft-manelidis-dnsop-domain-affiliation-01)"
-        ),
+        help="Generate DAC TXT records",
     )
     _add_dac_generate_args(dac_generate)
     dac_generate.set_defaults(func=cmd_dac_generate)
 
     dac_verify = dac_sub.add_parser(
         "verify",
-        help=(
-            "Verify a DAC affiliation (experimental, draft-manelidis-dnsop-domain-affiliation-01)"
-        ),
+        help="Verify a DAC affiliation",
     )
     _add_dac_verify_args(dac_verify)
     dac_verify.set_defaults(func=cmd_dac_verify)
 
     dac_lookup = dac_sub.add_parser(
         "lookup",
-        help=(
-            "Inspect _affiliation TXT records "
-            "(experimental, draft-manelidis-dnsop-domain-affiliation-01)"
-        ),
+        help="Inspect _affiliation TXT records",
     )
     dac_lookup.add_argument("domain", help="Domain whose _affiliation records to inspect")
     dac_lookup.add_argument("--json", action="store_true", help="Machine-readable JSON output")
@@ -143,8 +139,7 @@ def _missing_ds_command(args: argparse.Namespace) -> int:
 
 def _missing_dac_command(args: argparse.Namespace) -> int:
     print(
-        "domkin: specify a dac subcommand: token, generate, verify, or lookup "
-        "(experimental, draft-manelidis-dnsop-domain-affiliation-01)",
+        "domkin: specify a dac subcommand: token, generate, verify, or lookup",
         file=sys.stderr,
     )
     return 2

@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.2.1 - 2026-12-28
+
+- Describe Domain Set Discovery Protocol (DSDP) and Domain Affiliation
+  Confirmation (DAC) symmetrically as experimental individual
+  Internet-Drafts in the README and CLI help.
+- `draft-barrett-domain-set-00` and
+  `draft-manelidis-dnsop-domain-affiliation-01` have the same IETF
+  standing: neither is an adopted Working Group draft or an RFC.
+
 ## 0.2.0 - 2026-12-28
 
 - Experimental Domain Affiliation Confirmation (DAC) support for
