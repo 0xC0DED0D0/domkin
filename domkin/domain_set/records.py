@@ -15,7 +15,10 @@ from domkin.domains import (
 from domkin.errors import DomainError, RecordError
 
 VERSION_TAG = "v=domainset1"
-_VERSION_RE = re.compile(r"^v=domainset1(?:\s*;|\s*$)")
+# Match v=domainset1 as a version tag, not a prefix of another version such as
+# v=domainset10. A tag followed by whitespace and invalid syntax is still a
+# domain-set record and is rejected later as malformed.
+_VERSION_RE = re.compile(r"^v=domainset1(?:$|[\s;])")
 _EXT_NAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9-]{0,31}$")
 _EXT_VALUE_RE = re.compile(r"^[\x21-\x3A\x3C-\x7E]*$")
 _KNOWN_FIELDS = {

@@ -12,6 +12,12 @@ def test_version_prefix_strict():
     assert not is_domainset_txt("v=domainset10")
     assert not is_domainset_txt("v=domainset1x")
     assert not is_domainset_txt("v=spf1")
+    assert is_domainset_txt("v=domainset1 foo")
+
+
+def test_malformed_domainset1_syntax_is_record_error():
+    with pytest.raises(RecordError):
+        parse_record("v=domainset1 foo")
 
 
 def test_parse_inline_record():

@@ -1,10 +1,11 @@
 """Section 6 verification: authentication, EDE, expiry, fallback, attestation."""
 
+import gzip
 from datetime import datetime, timezone
 
 from domkin.dnslookup import TxtLookupResult
 from domkin.domain_set.manifest import build_manifest, dumps_manifest, sha256_digest
-from domkin.domain_set.verify import FetchResult, Verifier
+from domkin.domain_set.verify import FetchResult, Verifier, decode_http_body
 
 from tests.conftest import FakeFetch, FakeLookup, txt_ok
 
@@ -480,3 +481,147 @@ def test_invalid_domain_rejected():
         assert "hostname" in str(exc) or "domain" in str(exc)
     else:
         raise AssertionError("expected invalid domain to fail")
+
+
+def test_unsigned_complete_does_not_widen_from_well_known():
+    body = dumps_manifest(build_manifest(["example.com", "example.org", "example.net"]))
+    lookup = FakeLookup(
+        {
+            "_domain-set.example.com.": txt_ok(
+                "_domain-set.example.com.",
+                ["v=domainset1; complete=yes; expires=2027-10-30T00:00:00Z"],
+                dnssec=False,
+            )
+        }
+    )
+    fetch = FakeFetch(
+        {
+            "https://example.com/.well-known/domain-set": FetchResult(
+                url="https://example.com/.well-known/domain-set",
+                status=200,
+                body=body,
+                final_url="https://example.com/.well-known/domain-set",
+                kind="ok",
+            )
+        }
+    )
+    pub = Verifier(lookup=lookup, fetch=fetch, now=NOW, allow_well_known=True).publication_for(
+        "example.com"
+    )
+    assert pub.state == "ok"
+    assert pub.members == ["example.com"]
+    assert pub.complete is True
+    assert pub.authenticated is False
+    assert fetch.urls == []
+
+
+def test_complete_respects_no_well_known():
+    lookup = FakeLookup(
+        {
+            "_domain-set.example.com.": txt_ok(
+                "_domain-set.example.com.",
+                ["v=domainset1; complete=yes"],
+                dnssec=False,
+            )
+        }
+    )
+    fetch = FakeFetch()
+    pub = Verifier(lookup=lookup, fetch=fetch, now=NOW, allow_well_known=False).publication_for(
+        "example.com"
+    )
+    assert pub.members == ["example.com"]
+    assert fetch.urls == []
+
+
+def test_digest_mismatch_on_non_json_body_is_warning():
+    bad = "sha256:" + ("A" * 43)
+    lookup = FakeLookup(
+        {
+            "_domain-set.example.com.": txt_ok(
+                "_domain-set.example.com.",
+                [
+                    "v=domainset1; uri=https://example.com/.well-known/domain-set; digest="
+                    + bad
+                ],
+                dnssec=True,
+            ),
+            "_domain-set.example.org.": txt_ok(
+                "_domain-set.example.org.",
+                ["v=domainset1; members=example.com,example.org"],
+                dnssec=True,
+            ),
+        }
+    )
+    fetch = FakeFetch(
+        {
+            "https://example.com/.well-known/domain-set": FetchResult(
+                url="https://example.com/.well-known/domain-set",
+                status=200,
+                body=b"not-json",
+                final_url="https://example.com/.well-known/domain-set",
+                kind="ok",
+            )
+        }
+    )
+    report = Verifier(lookup=lookup, fetch=fetch, now=NOW, allow_well_known=False).verify(
+        [], pair=("example.com", "example.org")
+    )
+    assert report.links[0].result != "permerror"
+    assert any("digest mismatch" in w for w in report.links[0].warnings)
+
+
+def test_gzip_body_is_decoded_before_digest():
+    plain = dumps_manifest(build_manifest(["example.com", "example.org"]))
+    compressed = gzip.compress(plain)
+    assert decode_http_body(compressed, "gzip") == plain
+    digest = sha256_digest(plain)
+    lookup = FakeLookup(
+        {
+            "_domain-set.example.com.": txt_ok(
+                "_domain-set.example.com.",
+                [f"v=domainset1; uri=https://example.com/.well-known/domain-set; digest={digest}"],
+                dnssec=True,
+            ),
+            "_domain-set.example.org.": txt_ok(
+                "_domain-set.example.org.",
+                ["v=domainset1; members=example.com,example.org"],
+                dnssec=True,
+            ),
+        }
+    )
+    fetch = FakeFetch(
+        {
+            "https://example.com/.well-known/domain-set": FetchResult(
+                url="https://example.com/.well-known/domain-set",
+                status=200,
+                body=plain,
+                final_url="https://example.com/.well-known/domain-set",
+                kind="ok",
+            )
+        }
+    )
+    report = Verifier(lookup=lookup, fetch=fetch, now=NOW, allow_well_known=False).verify(
+        [], pair=("example.com", "example.org")
+    )
+    assert report.links[0].result == "confirmed"
+
+
+def test_malformed_domainset1_txt_is_permerror():
+    lookup = FakeLookup(
+        {
+            "_domain-set.example.com.": txt_ok(
+                "_domain-set.example.com.",
+                ["v=domainset1 foo"],
+                dnssec=True,
+            ),
+            "_domain-set.example.org.": txt_ok(
+                "_domain-set.example.org.",
+                ["v=domainset1; members=example.com,example.org"],
+                dnssec=True,
+            ),
+        }
+    )
+    report = Verifier(lookup=lookup, fetch=FakeFetch(), now=NOW, allow_well_known=False).verify(
+        [], pair=("example.com", "example.org")
+    )
+    assert report.links[0].result == "permerror"

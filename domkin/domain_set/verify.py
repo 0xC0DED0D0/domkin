@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import gzip
+import io
 import ipaddress
 import socket
 import ssl
@@ -354,6 +356,9 @@ class Verifier:
                 )
         elif record.uri:
             fetched = self.fetch(record.uri)
+            digest_failure = _digest_mismatch_publication(domain, record, fetched)
+            if digest_failure is not None:
+                return digest_failure
             manifest_pub = self._members_from_fetch(
                 domain,
                 fetched,
@@ -372,15 +377,6 @@ class Verifier:
             channel = manifest_pub.channel
             direction_label = manifest_pub.direction_label
             source = "manifest"
-            if record.digest and not digest_matches(record.digest, fetched.body):
-                warnings.append("digest mismatch")
-                return Publication(
-                    domain=domain,
-                    state="none",
-                    warnings=warnings,
-                    error="digest mismatch",
-                    source="manifest",
-                )
 
         if record.members is not None:
             if lookup.dnssec:
@@ -392,22 +388,18 @@ class Verifier:
                 channel = "none"
                 direction_label = "none"
         elif record.is_single_domain_complete:
+            # Sections 5.1 and 6.8: complete=yes with neither members nor uri
+            # declares that the publishing domain is the only member. Membership
+            # MUST NOT be widened from a well-known manifest.
+            members = [domain]
             if lookup.dnssec:
                 authenticated = True
                 channel = "dnssec"
                 direction_label = "dnssec-inline"
             else:
-                # Unsigned single-domain records can still authenticate via a
-                # well-known manifest at the publishing domain.
-                wk = self._well_known_publication(domain, required=False)
-                if wk.state == "ok" and wk.authenticated:
-                    members = wk.members or members
-                    authenticated = True
-                    channel = "webpki"
-                    direction_label = "webpki-direct"
-                    warnings.extend(wk.warnings)
-                else:
-                    authenticated = False
+                authenticated = False
+                channel = "none"
+                direction_label = "none"
 
         if record.uri and lookup.dnssec and record.digest and direction_label == "none":
             direction_label = "dnssec-digest"
@@ -577,6 +569,23 @@ class Verifier:
         return Publication(domain=domain, state="none", source="well-known")
 
 
+def decode_http_body(body: bytes, content_encoding: str | None) -> bytes:
+    """Return HTTP body octets after removing Content-Encoding, such as gzip."""
+    if not content_encoding:
+        return body
+    encoding = content_encoding.strip().lower()
+    if encoding in {"", "identity"}:
+        return body
+    if encoding == "gzip":
+        try:
+            with gzip.GzipFile(fileobj=io.BytesIO(body)) as gz:
+                decoded = gz.read(MAX_MANIFEST_BYTES + 1)
+        except OSError as exc:
+            raise ValueError(f"invalid gzip content coding: {exc}") from exc
+        return decoded
+    raise ValueError(f"unsupported content coding {content_encoding!r}")
+
+
 def fetch_https(url: str) -> FetchResult:
     """Retrieve an HTTPS resource with bounded size, redirects, and SSRF checks."""
     parsed = urlparse(url)
@@ -603,8 +612,19 @@ def fetch_https(url: str) -> FetchResult:
         try:
             with opener.open(request, timeout=HTTP_TIMEOUT) as response:
                 status = getattr(response, "status", 200)
-                body = response.read(MAX_MANIFEST_BYTES + 1)
+                raw_body = response.read(MAX_MANIFEST_BYTES + 1)
+                encoding = response.headers.get("Content-Encoding")
                 final_url = response.geturl()
+                try:
+                    body = decode_http_body(raw_body, encoding)
+                except ValueError as exc:
+                    return FetchResult(
+                        url=url,
+                        status=status,
+                        kind="permerror",
+                        error=str(exc),
+                        final_url=final_url,
+                    )
         except urllib.error.HTTPError as exc:
             status = exc.code
             if status in {301, 302, 303, 307, 308}:
@@ -680,6 +700,27 @@ def fetch_https(url: str) -> FetchResult:
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: ANN001
         return None
+
+
+def _digest_mismatch_publication(
+    domain: str,
+    record: DomainSetRecord,
+    fetched: FetchResult,
+) -> Publication | None:
+    """Check digest on decoded body bytes before JSON parsing (Section 5.1)."""
+    if not record.digest:
+        return None
+    if fetched.kind != "ok" or fetched.status != 200:
+        return None
+    if digest_matches(record.digest, fetched.body):
+        return None
+    return Publication(
+        domain=domain,
+        state="none",
+        warnings=["digest mismatch"],
+        error="digest mismatch",
+        source="manifest",
+    )
 
 
 def _http_status_kind(status: int) -> str:
