@@ -10,6 +10,9 @@ from pathlib import Path
 
 from domkin import __version__
 from domkin.comments import cloudflare_comment
+from domkin.dac.generate import build_publications, write_https_files
+from domkin.dac.tokens import DEFAULT_TOKEN_BITS, generate_token
+from domkin.dac.verify import Verifier as DacVerifier
 from domkin.domain_set.manifest import (
     build_manifest,
     dumps_manifest,
@@ -46,7 +49,10 @@ def main(argv: Sequence[str] | None = None) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="domkin",
-        description="Experimental Domain Set Discovery Protocol (DSDP) CLI",
+        description=(
+            "Experimental Domain Set Discovery Protocol (DSDP) and "
+            "Domain Affiliation Confirmation (DAC) CLI"
+        ),
     )
     parser.add_argument("--version", action="version", version=f"domkin {__version__}")
     sub = parser.add_subparsers(dest="command")
@@ -71,11 +77,76 @@ def build_parser() -> argparse.ArgumentParser:
     verify.set_defaults(func=cmd_verify)
 
     domain_set.set_defaults(func=_missing_ds_command)
+
+    dac = sub.add_parser(
+        "dac",
+        help=(
+            "Domain Affiliation Confirmation commands "
+            "(experimental, draft-manelidis-dnsop-domain-affiliation-01)"
+        ),
+        description=(
+            "Domain Affiliation Confirmation commands "
+            "(experimental, draft-manelidis-dnsop-domain-affiliation-01)"
+        ),
+    )
+    dac_sub = dac.add_subparsers(dest="dac_command")
+
+    dac_token = dac_sub.add_parser(
+        "token",
+        help=("Generate a DAC token (experimental, draft-manelidis-dnsop-domain-affiliation-01)"),
+    )
+    dac_token.add_argument(
+        "--bits",
+        type=int,
+        default=DEFAULT_TOKEN_BITS,
+        help="Token entropy in bits (default 160, minimum 128)",
+    )
+    dac_token.set_defaults(func=cmd_dac_token)
+
+    dac_generate = dac_sub.add_parser(
+        "generate",
+        help=(
+            "Generate DAC TXT records (experimental, draft-manelidis-dnsop-domain-affiliation-01)"
+        ),
+    )
+    _add_dac_generate_args(dac_generate)
+    dac_generate.set_defaults(func=cmd_dac_generate)
+
+    dac_verify = dac_sub.add_parser(
+        "verify",
+        help=(
+            "Verify a DAC affiliation (experimental, draft-manelidis-dnsop-domain-affiliation-01)"
+        ),
+    )
+    _add_dac_verify_args(dac_verify)
+    dac_verify.set_defaults(func=cmd_dac_verify)
+
+    dac_lookup = dac_sub.add_parser(
+        "lookup",
+        help=(
+            "Inspect _affiliation TXT records "
+            "(experimental, draft-manelidis-dnsop-domain-affiliation-01)"
+        ),
+    )
+    dac_lookup.add_argument("domain", help="Domain whose _affiliation records to inspect")
+    dac_lookup.add_argument("--json", action="store_true", help="Machine-readable JSON output")
+    dac_lookup.set_defaults(func=cmd_dac_lookup)
+
+    dac.set_defaults(func=_missing_dac_command)
     return parser
 
 
 def _missing_ds_command(args: argparse.Namespace) -> int:
     print("domkin: specify a domain-set subcommand: generate, manifest, or verify", file=sys.stderr)
+    return 2
+
+
+def _missing_dac_command(args: argparse.Namespace) -> int:
+    print(
+        "domkin: specify a dac subcommand: token, generate, verify, or lookup "
+        "(experimental, draft-manelidis-dnsop-domain-affiliation-01)",
+        file=sys.stderr,
+    )
     return 2
 
 
@@ -448,6 +519,180 @@ def _dns_record(
         comment=comment,
         domain=owner_domain,
     )
+
+
+def _add_dac_generate_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--confirming", required=True, help="Confirming domain")
+    parser.add_argument(
+        "--affiliated",
+        action="append",
+        default=[],
+        help="Affiliated domain (repeatable)",
+    )
+    parser.add_argument(
+        "--token", help="Explicit token; valid only with a single affiliated domain"
+    )
+    parser.add_argument("--channel", choices=["dns", "https"], default="dns")
+    parser.add_argument(
+        "--rel", choices=["same-entity", "third-party"], help="Confirmation relationship"
+    )
+    parser.add_argument("--scope", choices=["subtree"], help="Confirmation scope")
+    parser.add_argument("--expires", help="Confirmation expiry date YYYY-MM-DD")
+    parser.add_argument("--mode", choices=["enforce", "test"], help="Confirming-domain mode")
+    parser.add_argument("--contact", help="Abuse contact URI (mailto or https)")
+    parser.add_argument("--report-uri", help="Failure-report URI for the marker f tag")
+    parser.add_argument(
+        "--https-dir",
+        "--https-file",
+        dest="https_dir",
+        help="Write HTTPS confirmation files under DIR/.well-known/affiliation/",
+    )
+    parser.add_argument(
+        "--ttl", type=int, help="Record TTL (default 3600, or 1 with --cf-comments)"
+    )
+    parser.add_argument("--format", choices=["bind", "csv", "json"], default="bind")
+    parser.add_argument("--output", help="Write combined output to a file")
+    parser.add_argument("--outdir", help="Write one file per record")
+    parser.add_argument("--cf-comments", action="store_true", help="Add Cloudflare DNS comments")
+    parser.add_argument("--comment-lang", choices=["en", "sv"], default="en")
+
+
+def _add_dac_verify_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("affiliated", help="Affiliated domain to verify")
+    parser.add_argument("--confirming", help="Require this confirming domain")
+    parser.add_argument("--token", help="Use this token with --confirming, skipping the claim")
+    parser.add_argument("--json", action="store_true", help="Machine-readable JSON output")
+    parser.add_argument(
+        "--no-https", action="store_true", help="Disable the HTTPS confirmation channel"
+    )
+
+
+def cmd_dac_token(args: argparse.Namespace) -> int:
+    print(generate_token(bits=args.bits))
+    return 0
+
+
+def cmd_dac_generate(args: argparse.Namespace) -> int:
+    if args.output and args.outdir:
+        raise CliError("cannot use --output and --outdir together")
+    if args.ttl is not None and args.ttl < 0:
+        raise CliError("--ttl must be a non-negative integer")
+    ttl = args.ttl
+    if ttl is None:
+        ttl = 1 if args.cf_comments else 3600
+    affiliated = list(args.affiliated)
+    result = build_publications(
+        confirming=args.confirming,
+        affiliated=affiliated,
+        token=args.token,
+        channel=args.channel,
+        mode=args.mode,
+        contact=args.contact,
+        report_uri=args.report_uri,
+        rel=args.rel,
+        scope=args.scope,
+        expires=args.expires,
+        ttl=ttl,
+        cf_comments=bool(args.cf_comments),
+        comment_lang=args.comment_lang,
+    )
+    if args.channel == "https" and not args.https_dir:
+        print(
+            "domkin: warning: HTTPS channel selected; pass --https-dir to write confirmation files",
+            file=sys.stderr,
+        )
+    if args.https_dir:
+        write_https_files(
+            args.https_dir,
+            result.https_files or {plan.token: plan.confirmation + "\n" for plan in result.plans},
+        )
+    rendered = write_output(
+        result.records,
+        args.format,
+        include_comment=bool(args.cf_comments),
+        output=args.output,
+        outdir=args.outdir,
+    )
+    if rendered is not None:
+        sys.stdout.write(rendered)
+    for plan in result.plans:
+        print(f"domkin: {plan.affiliated} token={plan.token}", file=sys.stderr)
+    return 0
+
+
+def cmd_dac_verify(args: argparse.Namespace) -> int:
+    if args.token and not args.confirming:
+        raise CliError("--token requires --confirming")
+    verifier_kwargs = {}
+    if getattr(args, "lookup", None) is not None:
+        verifier_kwargs["lookup"] = args.lookup
+    if getattr(args, "fetch", None) is not None:
+        verifier_kwargs["fetch"] = args.fetch
+    if getattr(args, "now", None) is not None:
+        verifier_kwargs["now"] = args.now
+    verifier = DacVerifier(allow_https=not args.no_https, **verifier_kwargs)
+    report = verifier.verify(args.affiliated, confirming=args.confirming, token=args.token)
+    if args.json:
+        sys.stdout.write(json.dumps(report.as_dict(), indent=2) + "\n")
+    else:
+        _print_dac_report(report)
+    return report.exit_code()
+
+
+def cmd_dac_lookup(args: argparse.Namespace) -> int:
+    verifier_kwargs = {}
+    if getattr(args, "lookup", None) is not None:
+        verifier_kwargs["lookup"] = args.lookup
+    payload = DacVerifier(**verifier_kwargs).lookup_records(args.domain)
+    if args.json:
+        sys.stdout.write(json.dumps(payload, indent=2) + "\n")
+    else:
+        print(f"{payload['qname']}: {payload['status']}")
+        if payload.get("dnssec"):
+            print("  dnssec: yes")
+        if payload.get("cname") or payload.get("dname"):
+            print("  alias: CNAME/DNAME present")
+        if payload.get("error") and payload["status"] == "temperror":
+            print(f"  error: {payload['error']}")
+        for item in payload.get("records", []):
+            if not item.get("dac"):
+                print(f"  ignored: {item['raw']}")
+                continue
+            if not item.get("well_formed"):
+                print(f"  malformed: {item['raw']} ({item.get('error')})")
+                continue
+            print(f"  {item.get('role')}: {item['raw']}")
+    if payload["status"] == "temperror":
+        return 1
+    return 0
+
+
+def _print_dac_report(report) -> None:  # noqa: ANN001
+    print(f"{report.affiliated}: {report.result}")
+    if report.confirming:
+        print(f"  confirming: {report.confirming}")
+    if report.channel:
+        print(f"  channel: {report.channel}")
+    auth = report.authentication or "none"
+    print(f"  authentication: {auth}")
+    if report.mode:
+        print(f"  mode: {report.mode}")
+    if report.covers_subtree:
+        print("  scope: subtree")
+    if report.relationship:
+        print(f"  relationship: {report.relationship}")
+    if report.contact:
+        print(f"  contact: {report.contact}")
+    if report.expiry:
+        print(f"  expires: {report.expiry}")
+    if report.reuse_seconds is not None:
+        print(f"  reuse_seconds: {report.reuse_seconds}")
+    if report.reason:
+        print(f"  reason: {report.reason}")
+    if report.error:
+        print(f"  error: {report.error}")
+    for warning in report.warnings:
+        print(f"  warning: {warning}")
 
 
 if __name__ == "__main__":

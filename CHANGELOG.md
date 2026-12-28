@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.2.0 - 2026-12-28
+
+- Experimental Domain Affiliation Confirmation (DAC) support for
+  `draft-manelidis-dnsop-domain-affiliation-01`.
+- CLI subcommands: `domkin dac token`, `generate`, `verify`, and `lookup`.
+- Claim, marker, and confirmation TXT records, DNS and HTTPS channels,
+  Section 6 verification states, and Appendix C test vectors.
+- BIND, CSV, and JSON output with optional Cloudflare DNS comments
+  (`[info/dac]`) in English and Swedish.
+
 ## 0.1.0 - 2026-12-28
 
 - Initial experimental implementation of the Domain Set Discovery Protocol

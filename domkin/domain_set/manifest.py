@@ -155,8 +155,7 @@ def parse_manifest(obj: Any) -> DomainSetManifest:
     extras = {
         key: value
         for key, value in obj.items()
-        if key
-        not in {"version", "members", "primary", "verified", "expires", "complete", "entity"}
+        if key not in {"version", "members", "primary", "verified", "expires", "complete", "entity"}
     }
     return DomainSetManifest(
         members=members,

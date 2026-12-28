@@ -17,7 +17,7 @@ STALE_NXDOMAIN_EDE = 19
 
 @dataclass
 class TxtLookupResult:
-    """Outcome of a TXT lookup at a ``_domain-set`` owner name."""
+    """Outcome of a TXT lookup at an underscored owner name."""
 
     qname: str
     status: str
@@ -25,6 +25,10 @@ class TxtLookupResult:
     dnssec: bool = False
     ede_codes: list[int] = field(default_factory=list)
     error: str | None = None
+    cname: bool = False
+    dname: bool = False
+    ttl: int | None = None
+    rcode: str | None = None
 
     @property
     def unverifiable(self) -> bool:
@@ -65,12 +69,17 @@ def lookup_txt(qname: str, *, lifetime: float = 5.0) -> TxtLookupResult:
     ede_codes = _ede_codes(response)
     dnssec = bool(response.flags & dns.flags.AD)
     records = [_concat_txt(rdata) for rdata in answer]
+    cname, dname = _alias_flags(response)
     result = TxtLookupResult(
         qname=owner,
         status="ok",
         records=records,
         dnssec=dnssec,
         ede_codes=ede_codes,
+        cname=cname,
+        dname=dname,
+        ttl=_answer_ttl(answer, response),
+        rcode="noerror",
     )
     if result.unverifiable:
         result.status = "temperror"
@@ -87,12 +96,18 @@ def _from_exception(qname: str, status: str, exc: Exception) -> TxtLookupResult:
             response = None
     ede_codes = _ede_codes(response) if response is not None else []
     dnssec = bool(response.flags & dns.flags.AD) if response is not None else False
+    cname, dname = _alias_flags(response)
+    rcode = "nxdomain" if status == "nxdomain" else "noerror" if status == "nodata" else status
     result = TxtLookupResult(
         qname=qname,
         status=status,
         dnssec=dnssec,
         ede_codes=ede_codes,
         error=str(exc),
+        cname=cname,
+        dname=dname,
+        ttl=_negative_ttl(response),
+        rcode=rcode,
     )
     if result.unverifiable:
         result.status = "temperror"
@@ -123,3 +138,52 @@ def _concat_txt(rdata: object) -> str:
     strings = getattr(rdata, "strings", ())
     joined = b"".join(strings)
     return joined.decode("utf-8", errors="replace")
+
+
+def _alias_flags(response: object) -> tuple[bool, bool]:
+    """Return whether the answer section contains CNAME or DNAME records."""
+    if response is None or not hasattr(response, "answer"):
+        return False, False
+    cname = False
+    dname = False
+    try:
+        for rrset in response.answer:
+            rdtype = getattr(rrset, "rdtype", None)
+            if rdtype == dns.rdatatype.CNAME:
+                cname = True
+            elif rdtype == dns.rdatatype.DNAME:
+                dname = True
+    except Exception:
+        return False, False
+    return cname, dname
+
+
+def _answer_ttl(answer: object, response: object) -> int | None:
+    ttl = getattr(getattr(answer, "rrset", None), "ttl", None)
+    if ttl is not None:
+        return int(ttl)
+    if response is None or not hasattr(response, "answer"):
+        return None
+    ttls = [int(rrset.ttl) for rrset in response.answer if hasattr(rrset, "ttl")]
+    return min(ttls) if ttls else None
+
+
+def _negative_ttl(response: object) -> int | None:
+    """Return the RFC 2308 negative TTL from the SOA MINIMUM/TTL, if present."""
+    if response is None or not hasattr(response, "authority"):
+        return None
+    try:
+        for rrset in response.authority:
+            if getattr(rrset, "rdtype", None) != dns.rdatatype.SOA:
+                continue
+            soa_ttl = int(rrset.ttl)
+            minimum = None
+            for rdata in rrset:
+                minimum = getattr(rdata, "minimum", None)
+                break
+            if minimum is None:
+                return soa_ttl
+            return min(soa_ttl, int(minimum))
+    except Exception:
+        return None
+    return None

@@ -1,6 +1,5 @@
 """CLI generation modes for domain-set records."""
 
-
 from domkin.cli import main
 from domkin.domain_set.manifest import sha256_digest
 from domkin.domain_set.records import parse_record

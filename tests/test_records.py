@@ -36,9 +36,7 @@ def test_parse_concatenated_whitespace():
 
 def test_both_members_and_uri_is_malformed():
     with pytest.raises(RecordError):
-        parse_record(
-            "v=domainset1; members=example.com,example.org; uri=https://example.com/ds"
-        )
+        parse_record("v=domainset1; members=example.com,example.org; uri=https://example.com/ds")
 
 
 def test_neither_members_nor_uri_without_complete():
