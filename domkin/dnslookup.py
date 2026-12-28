@@ -1,0 +1,125 @@
+"""DNS TXT lookup with EDNS0, the DO bit, the AD flag, and RFC 8914 EDE."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from dataclasses import dataclass, field
+
+import dns.exception
+import dns.flags
+import dns.rdatatype
+import dns.resolver
+
+# RFC 8914 codes that make a lookup unverifiable (draft-barrett-domain-set-00 §6.1).
+UNVERIFIABLE_EDE = frozenset({4, 15, 16, 17, 18})
+STALE_NXDOMAIN_EDE = 19
+
+
+@dataclass
+class TxtLookupResult:
+    """Outcome of a TXT lookup at a ``_domain-set`` owner name."""
+
+    qname: str
+    status: str
+    records: list[str] = field(default_factory=list)
+    dnssec: bool = False
+    ede_codes: list[int] = field(default_factory=list)
+    error: str | None = None
+
+    @property
+    def unverifiable(self) -> bool:
+        return any(code in UNVERIFIABLE_EDE for code in self.ede_codes)
+
+    @property
+    def stale_nxdomain(self) -> bool:
+        return STALE_NXDOMAIN_EDE in self.ede_codes
+
+
+LookupFn = Callable[[str], TxtLookupResult]
+
+
+def lookup_txt(qname: str, *, lifetime: float = 5.0) -> TxtLookupResult:
+    """Query TXT records for *qname* using EDNS0 and the DNSSEC OK bit."""
+    owner = qname if qname.endswith(".") else f"{qname}."
+    resolver = dns.resolver.Resolver()
+    resolver.use_edns(edns=0, ednsflags=dns.flags.DO)
+    resolver.lifetime = lifetime
+    try:
+        answer = resolver.resolve(owner, dns.rdatatype.TXT, raise_on_no_answer=True)
+    except dns.resolver.NXDOMAIN as exc:
+        return _from_exception(owner, "nxdomain", exc)
+    except dns.resolver.NoAnswer as exc:
+        return _from_exception(owner, "nodata", exc)
+    except dns.resolver.LifetimeTimeout as exc:
+        return TxtLookupResult(qname=owner, status="temperror", error=str(exc))
+    except dns.resolver.NoNameservers as exc:
+        return TxtLookupResult(qname=owner, status="temperror", error=str(exc))
+    except dns.exception.Timeout as exc:
+        return TxtLookupResult(qname=owner, status="temperror", error=str(exc))
+    except dns.resolver.YXDOMAIN as exc:
+        return TxtLookupResult(qname=owner, status="permerror", error=str(exc))
+    except dns.exception.DNSException as exc:
+        return TxtLookupResult(qname=owner, status="temperror", error=str(exc))
+
+    response = answer.response
+    ede_codes = _ede_codes(response)
+    dnssec = bool(response.flags & dns.flags.AD)
+    records = [_concat_txt(rdata) for rdata in answer]
+    result = TxtLookupResult(
+        qname=owner,
+        status="ok",
+        records=records,
+        dnssec=dnssec,
+        ede_codes=ede_codes,
+    )
+    if result.unverifiable:
+        result.status = "temperror"
+        result.error = f"unverifiable DNS response (EDE {ede_codes})"
+    return result
+
+
+def _from_exception(qname: str, status: str, exc: Exception) -> TxtLookupResult:
+    response = None
+    if hasattr(exc, "response"):
+        try:
+            response = exc.response()
+        except Exception:
+            response = None
+    ede_codes = _ede_codes(response) if response is not None else []
+    dnssec = bool(response.flags & dns.flags.AD) if response is not None else False
+    result = TxtLookupResult(
+        qname=qname,
+        status=status,
+        dnssec=dnssec,
+        ede_codes=ede_codes,
+        error=str(exc),
+    )
+    if result.unverifiable:
+        result.status = "temperror"
+        result.error = f"unverifiable DNS response (EDE {ede_codes})"
+    elif result.stale_nxdomain and status == "nxdomain":
+        result.status = "temperror"
+        result.error = "stale NXDOMAIN (EDE 19) cannot corroborate absence"
+    return result
+
+
+def _ede_codes(response: object) -> list[int]:
+    if response is None or not hasattr(response, "extended_errors"):
+        return []
+    codes: list[int] = []
+    try:
+        errors = response.extended_errors()
+    except Exception:
+        return []
+    for option in errors:
+        code = getattr(option, "code", None)
+        if code is None:
+            continue
+        codes.append(int(code))
+    return codes
+
+
+def _concat_txt(rdata: object) -> str:
+    strings = getattr(rdata, "strings", ())
+    joined = b"".join(strings)
+    return joined.decode("utf-8", errors="replace")
