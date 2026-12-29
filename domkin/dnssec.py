@@ -108,12 +108,12 @@ def resolver_query(resolver: dns.resolver.Resolver) -> QueryFn:
             answer = resolver.resolve(qname, rdtype, raise_on_no_answer=False)
             return answer.response
         except dns.resolver.NXDOMAIN as exc:
-            response = _exception_response(exc)
+            response = exception_response(exc, qname)
             if response is None:
                 raise DnssecTempError("NXDOMAIN without a DNS response") from exc
             return response
         except dns.resolver.NoAnswer as exc:
-            response = _exception_response(exc)
+            response = exception_response(exc, qname)
             if response is None:
                 raise DnssecTempError("NODATA without a DNS response") from exc
             return response
@@ -181,7 +181,7 @@ class _Validator:
         if not nsec_rrsets and not nsec3_rrsets:
             raise _Bogus("signed zone returned a denial without NSEC or NSEC3")
         for rrset in nsec_rrsets + nsec3_rrsets:
-            self._validate_rrset(response, rrset, section_hint=response.authority)
+            self._validate_denial_rrset(response, rrset, zone)
         soa = _find_soa(response, qname)
         if soa is not None:
             self._validate_rrset(response, soa, section_hint=response.authority)
@@ -208,13 +208,18 @@ class _Validator:
         rrset: dns.rrset.RRset,
         section_hint: list | None = None,
     ) -> None:
-        zone = self._zone_state(rrset.name)
         rrsig = _find_rrsig(response, rrset.name, rrset.rdtype, section_hint)
+        if rrsig is None:
+            zone = self._zone_state(rrset.name)
+            if zone.signed:
+                raise _Bogus(f"signed zone omitted RRSIG for {rrset.name}")
+            raise _Insecure()
+        signer = _signer_name(rrsig)
+        zone = self._zone_state(signer)
+        if not _name_in_zone(rrset.name, signer):
+            raise _Bogus(f"{rrset.name} is not in the signer zone {signer}")
         if not zone.signed:
             raise _Insecure()
-        if rrsig is None:
-            raise _Bogus(f"signed zone omitted RRSIG for {rrset.name}")
-        signer = _signer_name(rrsig)
         if signer != zone.zone:
             raise _Bogus(f"RRSIG signer {signer} is not the zone cut {zone.zone}")
         to_validate = _rrset_for_signature(rrset, rrsig)
@@ -222,6 +227,25 @@ class _Validator:
             dns.dnssec.validate(to_validate, rrsig, {zone.zone: zone.keys})
         except dns.dnssec.ValidationFailure as exc:
             raise _Bogus(f"RRSIG validation failed for {rrset.name}") from exc
+
+    def _validate_denial_rrset(
+        self,
+        response: dns.message.Message,
+        rrset: dns.rrset.RRset,
+        zone: _ZoneState,
+    ) -> None:
+        rrsig = _find_rrsig(response, rrset.name, rrset.rdtype)
+        if rrsig is None:
+            raise _Bogus(f"unsigned denial record at {rrset.name}")
+        signer = _signer_name(rrsig)
+        if signer != zone.zone:
+            raise _Bogus("denial proof is not signed by the authoritative zone")
+        if not _name_in_zone(rrset.name, zone.zone):
+            raise _Bogus(f"denial record {rrset.name} is outside zone {zone.zone}")
+        try:
+            dns.dnssec.validate(rrset, rrsig, {zone.zone: zone.keys})
+        except dns.dnssec.ValidationFailure as exc:
+            raise _Bogus(f"denial proof validation failed for {rrset.name}") from exc
 
     def _zone_state(self, name: dns.name.Name) -> _ZoneState:
         name = name.canonicalize()
@@ -304,6 +328,8 @@ class _Validator:
         signer = _signer_name(rrsig)
         if signer != parent.zone:
             raise _Bogus("denial proof is not signed by the parent zone")
+        if not _name_in_zone(rrset.name, parent.zone):
+            raise _Bogus(f"denial record {rrset.name} is outside zone {parent.zone}")
         try:
             dns.dnssec.validate(rrset, rrsig, {parent.zone: parent.keys})
         except dns.dnssec.ValidationFailure as exc:
@@ -367,7 +393,26 @@ def _delegation_candidates(name: dns.name.Name) -> list[dns.name.Name]:
     return candidates
 
 
-def _exception_response(exc: Exception) -> dns.message.Message | None:
+def exception_response(
+    exc: Exception, qname: str | dns.name.Name | None = None
+) -> dns.message.Message | None:
+    """Return the DNS message carried by a resolver exception, if any."""
+    if isinstance(exc, dns.resolver.NXDOMAIN):
+        name = None
+        if qname is not None:
+            name = qname if isinstance(qname, dns.name.Name) else dns.name.from_text(qname)
+        if name is not None:
+            try:
+                return exc.response(name)
+            except Exception:
+                pass
+        try:
+            responses = exc.responses()
+        except Exception:
+            responses = {}
+        if name is not None and name in responses:
+            return responses[name]
+        return next(iter(responses.values()), None)
     if hasattr(exc, "response"):
         try:
             return exc.response()
@@ -380,6 +425,10 @@ def _absolute_name(name: dns.name.Name) -> dns.name.Name:
     if name.is_absolute():
         return name
     return name.concatenate(dns.name.root)
+
+
+def _name_in_zone(name: dns.name.Name, zone: dns.name.Name) -> bool:
+    return name.canonicalize().is_subdomain(zone.canonicalize())
 
 
 def _records_of_type(
@@ -515,9 +564,17 @@ def _nsec_proves_nxdomain(nsec_rrsets: list[dns.rrset.RRset], qname: dns.name.Na
         if rrset.name == qname:
             return False
         for rdata in rrset:
-            if _nsec_covers(rrset.name, rdata.next, qname):
+            if _nsec_covers(rrset.name, rdata.next, qname) and not _nsec_next_is_ent(
+                rdata.next, qname
+            ):
                 covered = True
     return covered
+
+
+def _nsec_next_is_ent(nxt: dns.name.Name, qname: dns.name.Name) -> bool:
+    next_c = _canonical(nxt)
+    qname_c = _canonical(qname)
+    return next_c != qname_c and next_c.is_subdomain(qname_c)
 
 
 def _nsec_proves_nodata(
@@ -531,6 +588,10 @@ def _nsec_proves_nodata(
             if rdtype in types or dns.rdatatype.CNAME in types:
                 return False
             return True
+    for rrset in nsec_rrsets:
+        for rdata in rrset:
+            if _nsec_covers(rrset.name, rdata.next, qname) and _nsec_next_is_ent(rdata.next, qname):
+                return True
     return False
 
 
@@ -604,43 +665,47 @@ def _nsec3_proves_nodata(
     return False
 
 
-def _nsec3_proves_nxdomain(
+def _nsec3_closest_encloser(
     nsec3_rrsets: list[dns.rrset.RRset], qname: dns.name.Name, zone: dns.name.Name
-) -> bool:
+) -> tuple[dns.name.Name, dns.rrset.RRset] | None:
     if not nsec3_rrsets:
-        return False
+        return None
     nsec3 = _nsec3_params(nsec3_rrsets[0])
-    closest = None
     current = qname
     while True:
         digest = _nsec3_hash(current, nsec3)
         if any(_nsec3_owner_hash(rrset) == digest for rrset in nsec3_rrsets):
-            closest = current
-            break
+            if current == qname:
+                return None
+            next_closer = qname
+            while next_closer.parent() != current:
+                next_closer = next_closer.parent()
+            nc_hash = _nsec3_hash(next_closer, nsec3)
+            for rrset in nsec3_rrsets:
+                if _nsec3_covers(_nsec3_owner_hash(rrset), rrset[0].next, nc_hash):
+                    return current, rrset
+            return None
         if current == zone:
-            break
+            return None
         try:
             current = current.parent()
         except dns.name.NoParent:
-            break
-    if closest is None or closest == qname:
+            return None
+
+
+def _nsec3_proves_nxdomain(
+    nsec3_rrsets: list[dns.rrset.RRset], qname: dns.name.Name, zone: dns.name.Name
+) -> bool:
+    proof = _nsec3_closest_encloser(nsec3_rrsets, qname, zone)
+    if proof is None:
         return False
-    next_closer = qname
-    while next_closer.parent() != closest:
-        next_closer = next_closer.parent()
-    nc_hash = _nsec3_hash(next_closer, nsec3)
+    closest, _covering = proof
+    nsec3 = _nsec3_params(nsec3_rrsets[0])
     wildcard = dns.name.from_text("*", closest)
     wc_hash = _nsec3_hash(wildcard, nsec3)
-    covered_nc = False
-    covered_wc = False
-    for rrset in nsec3_rrsets:
-        owner_hash = _nsec3_owner_hash(rrset)
-        next_hash = rrset[0].next
-        if _nsec3_covers(owner_hash, next_hash, nc_hash):
-            covered_nc = True
-        if _nsec3_covers(owner_hash, next_hash, wc_hash):
-            covered_wc = True
-    return covered_nc and covered_wc
+    return any(
+        _nsec3_covers(_nsec3_owner_hash(rrset), rrset[0].next, wc_hash) for rrset in nsec3_rrsets
+    )
 
 
 def _nsec3_ds_absence(
@@ -651,17 +716,15 @@ def _nsec3_ds_absence(
         if _nsec3_owner_hash(rrset) != _nsec3_hash(candidate, nsec3):
             continue
         types = _bitmap_types(nsec3)
-        if dns.rdatatype.DS in types:
-            raise _Bogus(f"NSEC3 at {candidate} claims a DS record")
+        if dns.rdatatype.DS in types or dns.rdatatype.CNAME in types:
+            raise _Bogus(f"NSEC3 at {candidate} claims a DS or CNAME record")
         if dns.rdatatype.NS in types and dns.rdatatype.SOA not in types:
             return "delegation"
         return "in-zone"
-    # Opt-out coverage of the next closer name proves an insecure delegation.
-    nsec3 = _nsec3_params(nsec3_rrsets[0])
-    target = _nsec3_hash(candidate, nsec3)
-    for rrset in nsec3_rrsets:
-        if int(rrset[0].flags) & NSEC3_OPTOUT and _nsec3_covers(
-            _nsec3_owner_hash(rrset), rrset[0].next, target
-        ):
-            return "delegation"
-    raise _Bogus(f"NSEC3 records do not prove DS absence at {candidate}")
+    proof = _nsec3_closest_encloser(nsec3_rrsets, candidate, zone)
+    if proof is None:
+        raise _Bogus(f"NSEC3 records do not prove DS absence at {candidate}")
+    _closest, covering = proof
+    if int(covering[0].flags) & NSEC3_OPTOUT:
+        return "delegation"
+    return "in-zone"

@@ -16,7 +16,7 @@ import dns.rrset
 from dns.dnssecalgs.eddsa import PrivateED25519
 from dns.rdtypes.dnskeybase import Flag
 from domkin.dnslookup import lookup_txt
-from domkin.dnssec import authenticate_txt_response
+from domkin.dnssec import authenticate_txt_response, exception_response
 from domkin.domain_set.verify import Verifier
 
 from tests.conftest import FakeFetch
@@ -339,6 +339,10 @@ def test_stripped_ds_with_nsec_proof_is_insecure():
 def _nsec3_for(name, zone, nxt_name, types, flags=0, salt=b"", iterations=0):
     owner_hash = dns.dnssec.nsec3_hash(name, salt, iterations, 1).rstrip("=").lower()
     next_hash = dns.dnssec.nsec3_hash(nxt_name, salt, iterations, 1).rstrip("=").lower()
+    return _nsec3_from_hashes(owner_hash, next_hash, zone, types, flags, iterations)
+
+
+def _nsec3_from_hashes(owner_hash, next_hash, zone, types, flags=0, iterations=0):
     owner = dns.name.from_text(owner_hash, zone)
     type_text = " ".join(dns.rdatatype.to_text(item) for item in types)
     return dns.rrset.from_text(
@@ -347,6 +351,17 @@ def _nsec3_for(name, zone, nxt_name, types, flags=0, salt=b"", iterations=0):
         "IN",
         "NSEC3",
         f"1 {flags} {iterations} - {next_hash} {type_text}",
+    )
+
+
+def _covering_nsec3(zone, types, flags=0):
+    """Return an NSEC3 that covers every hash except its owner hash."""
+    return _nsec3_from_hashes(
+        "0" * 32,
+        "v" * 32,
+        zone,
+        types,
+        flags=flags,
     )
 
 
@@ -475,5 +490,247 @@ def test_cname_nsec_nodata_uses_canonical_target():
     )
     result = authenticate_txt_response(
         message, alias, _query_from(mapping), trust_anchors=hierarchy.anchors
+    )
+    assert result.status == "secure"
+
+
+def test_nxdomain_exception_preserves_authority_and_validates():
+    hierarchy = SignedHierarchy()
+    mapping = hierarchy.mapping()
+    missing = dns.name.from_text("missing.signed.test.")
+    nsec = dns.rrset.from_text(
+        "signed.test.", 300, "IN", "NSEC", "z.signed.test. SOA NS RRSIG NSEC DNSKEY"
+    )
+    # Cover missing.signed.test. by spanning from apex to a later name.
+    nsec = dns.rrset.from_text(
+        "aaa.signed.test.", 300, "IN", "NSEC", "zzz.signed.test. A RRSIG NSEC"
+    )
+    soa = dns.rrset.from_text(
+        "signed.test.",
+        300,
+        "IN",
+        "SOA",
+        "ns.signed.test. hostmaster.signed.test. 1 3600 600 86400 300",
+    )
+    nx_msg = _response(
+        missing.to_text(),
+        dns.rdatatype.TXT,
+        [
+            soa,
+            _sign(soa, hierarchy.zone_priv, hierarchy.zone, hierarchy.zone_key),
+            nsec,
+            _sign(nsec, hierarchy.zone_priv, hierarchy.zone, hierarchy.zone_key),
+        ],
+        ad=True,
+        rcode=dns.rcode.NXDOMAIN,
+    )
+    mapping[(missing.to_text(), int(dns.rdatatype.TXT))] = nx_msg
+    miss_nsec = dns.rrset.from_text(
+        "aaa.signed.test.", 300, "IN", "NSEC", "zzz.signed.test. A RRSIG NSEC"
+    )
+    mapping[(missing.to_text(), int(dns.rdatatype.DS))] = _response(
+        missing.to_text(),
+        dns.rdatatype.DS,
+        [miss_nsec, _sign(miss_nsec, hierarchy.zone_priv, hierarchy.zone, hierarchy.zone_key)],
+        ad=True,
+        rcode=dns.rcode.NXDOMAIN,
+    )
+    extracted = dns.resolver.NXDOMAIN(qnames=[missing], responses={missing: nx_msg})
+    preserved = exception_response(extracted, missing)
+    assert preserved is not None
+    assert any(rrset.rdtype == dns.rdatatype.NSEC for rrset in preserved.authority)
+
+    with patch("domkin.dnslookup.dns.resolver.Resolver", lambda: MapResolver(mapping)):
+        with patch("domkin.dnssec.ROOT_TRUST_ANCHORS", hierarchy.anchors):
+            lookup = lookup_txt(missing.to_text())
+    assert lookup.status == "nxdomain"
+    assert lookup.dnssec is True
+
+
+def test_nsec3_denial_validates_against_signer_zone():
+    hierarchy = SignedHierarchy()
+    mapping = hierarchy.mapping()
+    missing = dns.name.from_text("gone.signed.test.")
+    apex = _nsec3_for(
+        hierarchy.zone,
+        hierarchy.zone,
+        dns.name.from_text("www.signed.test."),
+        [dns.rdatatype.SOA, dns.rdatatype.NS, dns.rdatatype.RRSIG, dns.rdatatype.DNSKEY],
+    )
+    cover = _covering_nsec3(
+        hierarchy.zone,
+        [dns.rdatatype.A, dns.rdatatype.RRSIG, dns.rdatatype.NSEC3],
+    )
+    soa = dns.rrset.from_text(
+        "signed.test.",
+        300,
+        "IN",
+        "SOA",
+        "ns.signed.test. hostmaster.signed.test. 1 3600 600 86400 300",
+    )
+    message = _response(
+        missing.to_text(),
+        dns.rdatatype.TXT,
+        [
+            soa,
+            _sign(soa, hierarchy.zone_priv, hierarchy.zone, hierarchy.zone_key),
+            apex,
+            _sign(apex, hierarchy.zone_priv, hierarchy.zone, hierarchy.zone_key),
+            cover,
+            _sign(cover, hierarchy.zone_priv, hierarchy.zone, hierarchy.zone_key),
+        ],
+        ad=True,
+        rcode=dns.rcode.NXDOMAIN,
+    )
+    mapping[(missing.to_text(), int(dns.rdatatype.TXT))] = message
+    mapping[(missing.to_text(), int(dns.rdatatype.DS))] = _response(
+        missing.to_text(),
+        dns.rdatatype.DS,
+        [
+            apex,
+            _sign(apex, hierarchy.zone_priv, hierarchy.zone, hierarchy.zone_key),
+            cover,
+            _sign(cover, hierarchy.zone_priv, hierarchy.zone, hierarchy.zone_key),
+        ],
+        ad=True,
+        rcode=dns.rcode.NXDOMAIN,
+    )
+    result = authenticate_txt_response(
+        message, missing, _query_from(mapping), trust_anchors=hierarchy.anchors
+    )
+    assert result.status == "secure"
+
+
+def test_nsec3_unsigned_child_ds_absence_without_optout():
+    hierarchy = SignedHierarchy()
+    mapping = hierarchy.mapping()
+    child = dns.name.from_text("unsigned.test.")
+    nsec3 = _nsec3_for(
+        child,
+        hierarchy.test,
+        dns.name.from_text("z.test."),
+        [dns.rdatatype.NS, dns.rdatatype.RRSIG],
+        flags=0,
+    )
+    mapping[("unsigned.test.", int(dns.rdatatype.DS))] = _response(
+        "unsigned.test.",
+        dns.rdatatype.DS,
+        [nsec3, _sign(nsec3, hierarchy.test_priv, hierarchy.test, hierarchy.test_key)],
+        ad=True,
+    )
+    owner = dns.name.from_text("_domain-set.unsigned.test.")
+    txt = dns.rrset.from_text(owner, 300, "IN", "TXT", '"v=domainset1; members=unsigned.test"')
+    mapping[(owner.to_text(), int(dns.rdatatype.TXT))] = _response(
+        owner.to_text(), dns.rdatatype.TXT, [txt], ad=True
+    )
+    mapping[(owner.to_text(), int(dns.rdatatype.DS))] = _response(
+        owner.to_text(), dns.rdatatype.DS, [], ad=True
+    )
+    result = authenticate_txt_response(
+        mapping[(owner.to_text(), int(dns.rdatatype.TXT))],
+        owner,
+        _query_from(mapping),
+        trust_anchors=hierarchy.anchors,
+    )
+    assert result.status == "insecure"
+    assert result.secure is False
+
+
+def test_nsec3_ent_or_missing_intermediate_without_optout():
+    hierarchy = SignedHierarchy()
+    mapping = hierarchy.mapping()
+    apex = _nsec3_for(
+        hierarchy.zone,
+        hierarchy.zone,
+        dns.name.from_text("zzz.signed.test."),
+        [dns.rdatatype.SOA, dns.rdatatype.NS, dns.rdatatype.RRSIG, dns.rdatatype.DNSKEY],
+    )
+    cover = _covering_nsec3(
+        hierarchy.zone,
+        [dns.rdatatype.A, dns.rdatatype.RRSIG, dns.rdatatype.NSEC3],
+    )
+    ent = dns.name.from_text("ent.signed.test.")
+    mapping[(ent.to_text(), int(dns.rdatatype.DS))] = _response(
+        ent.to_text(),
+        dns.rdatatype.DS,
+        [
+            apex,
+            _sign(apex, hierarchy.zone_priv, hierarchy.zone, hierarchy.zone_key),
+            cover,
+            _sign(cover, hierarchy.zone_priv, hierarchy.zone, hierarchy.zone_key),
+        ],
+        ad=True,
+    )
+    owner = dns.name.from_text("_domain-set.leaf.ent.signed.test.")
+    # leaf is a signed cut under the ENT; DS for leaf is published in signed.test.
+    leaf = dns.name.from_text("leaf.ent.signed.test.")
+    leaf_priv = PrivateED25519.generate()
+    leaf_key = leaf_priv.public_key().to_dnskey(flags=Flag.ZONE | Flag.SEP)
+    leaf_dnskey = dns.rrset.from_rdata(leaf, 300, leaf_key)
+    leaf_ds = dns.rrset.from_rdata(leaf, 300, dns.dnssec.make_ds(leaf, leaf_key, "SHA256"))
+    mapping[(leaf.to_text(), int(dns.rdatatype.DS))] = _response(
+        leaf.to_text(),
+        dns.rdatatype.DS,
+        [leaf_ds, _sign(leaf_ds, hierarchy.zone_priv, hierarchy.zone, hierarchy.zone_key)],
+        ad=True,
+    )
+    mapping[(leaf.to_text(), int(dns.rdatatype.DNSKEY))] = _response(
+        leaf.to_text(),
+        dns.rdatatype.DNSKEY,
+        [leaf_dnskey, _sign(leaf_dnskey, leaf_priv, leaf, leaf_key)],
+        ad=True,
+    )
+    txt = dns.rrset.from_text(
+        owner, 300, "IN", "TXT", '"v=domainset1; members=leaf.ent.signed.test"'
+    )
+    mapping[(owner.to_text(), int(dns.rdatatype.TXT))] = _response(
+        owner.to_text(),
+        dns.rdatatype.TXT,
+        [txt, _sign(txt, leaf_priv, leaf, leaf_key)],
+        ad=True,
+    )
+    owner_nsec3 = _nsec3_for(
+        owner,
+        leaf,
+        leaf,
+        [dns.rdatatype.TXT, dns.rdatatype.RRSIG],
+    )
+    mapping[(owner.to_text(), int(dns.rdatatype.DS))] = _response(
+        owner.to_text(),
+        dns.rdatatype.DS,
+        [owner_nsec3, _sign(owner_nsec3, leaf_priv, leaf, leaf_key)],
+        ad=True,
+    )
+    result = authenticate_txt_response(
+        mapping[(owner.to_text(), int(dns.rdatatype.TXT))],
+        owner,
+        _query_from(mapping),
+        trust_anchors=hierarchy.anchors,
+    )
+    assert result.status == "secure"
+
+
+def test_nsec_ent_nodata_proof():
+    hierarchy = SignedHierarchy()
+    mapping = hierarchy.mapping()
+    ent = dns.name.from_text("ent.signed.test.")
+    nsec = dns.rrset.from_text(
+        "aaa.signed.test.", 300, "IN", "NSEC", "child.ent.signed.test. A RRSIG NSEC"
+    )
+    mapping[(ent.to_text(), int(dns.rdatatype.DS))] = _response(
+        ent.to_text(),
+        dns.rdatatype.DS,
+        [nsec, _sign(nsec, hierarchy.zone_priv, hierarchy.zone, hierarchy.zone_key)],
+        ad=True,
+    )
+    message = _response(
+        ent.to_text(),
+        dns.rdatatype.TXT,
+        [nsec, _sign(nsec, hierarchy.zone_priv, hierarchy.zone, hierarchy.zone_key)],
+        ad=True,
+    )
+    mapping[(ent.to_text(), int(dns.rdatatype.TXT))] = message
+    result = authenticate_txt_response(
+        message, ent, _query_from(mapping), trust_anchors=hierarchy.anchors
     )
     assert result.status == "secure"

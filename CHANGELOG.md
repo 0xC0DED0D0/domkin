@@ -9,6 +9,9 @@
   authenticated denial proofs for missing DS or stripped RRSIGs, walk zone
   cuts label by label, and check CNAME negative answers against the
   canonical target name.
+- Preserve NXDOMAIN authority records, validate NSEC/NSEC3 against the
+  signer zone, accept non-opt-out NSEC3 DS-absence proofs, and recognize
+  NSEC empty-non-terminal NODATA proofs.
 
 ## 0.2.1 - 2026-12-28
 

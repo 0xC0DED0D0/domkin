@@ -10,7 +10,12 @@ import dns.flags
 import dns.rdatatype
 import dns.resolver
 
-from domkin.dnssec import INDETERMINATE, authenticate_txt_response, resolver_query
+from domkin.dnssec import (
+    INDETERMINATE,
+    authenticate_txt_response,
+    exception_response,
+    resolver_query,
+)
 
 # RFC 8914 codes that make a lookup unverifiable (draft-barrett-domain-set-00 §6.1).
 UNVERIFIABLE_EDE = frozenset({4, 15, 16, 17, 18})
@@ -117,12 +122,7 @@ def _apply_dnssec(
 def _from_exception(
     qname: str, status: str, exc: Exception, resolver: dns.resolver.Resolver
 ) -> TxtLookupResult:
-    response = None
-    if hasattr(exc, "response"):
-        try:
-            response = exc.response()
-        except Exception:
-            response = None
+    response = exception_response(exc, qname)
     ede_codes = _ede_codes(response) if response is not None else []
     cname, dname = _alias_flags(response)
     rcode = "nxdomain" if status == "nxdomain" else "noerror" if status == "nodata" else status
