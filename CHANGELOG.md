@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Authenticate DNSSEC locally instead of trusting the AD flag from the
+  system stub resolver. Forged AD bits no longer produce DSDP `confirmed`
+  or DAC `authentication: dnssec`. Bogus signatures yield `temperror`.
+
 ## 0.2.1 - 2026-12-28
 
 - Describe Domain Set Discovery Protocol (DSDP) and Domain Affiliation

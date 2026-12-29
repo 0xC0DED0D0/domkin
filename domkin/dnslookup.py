@@ -1,4 +1,4 @@
-"""DNS TXT lookup with EDNS0, the DO bit, the AD flag, and RFC 8914 EDE."""
+"""DNS TXT lookup with EDNS0, the DO bit, local DNSSEC validation, and RFC 8914 EDE."""
 
 from __future__ import annotations
 
@@ -9,6 +9,8 @@ import dns.exception
 import dns.flags
 import dns.rdatatype
 import dns.resolver
+
+from domkin.dnssec import INDETERMINATE, authenticate_txt_response, resolver_query
 
 # RFC 8914 codes that make a lookup unverifiable (draft-barrett-domain-set-00 §6.1).
 UNVERIFIABLE_EDE = frozenset({4, 15, 16, 17, 18})
@@ -45,15 +47,13 @@ LookupFn = Callable[[str], TxtLookupResult]
 def lookup_txt(qname: str, *, lifetime: float = 5.0) -> TxtLookupResult:
     """Query TXT records for *qname* using EDNS0 and the DNSSEC OK bit."""
     owner = qname if qname.endswith(".") else f"{qname}."
-    resolver = dns.resolver.Resolver()
-    resolver.use_edns(edns=0, ednsflags=dns.flags.DO)
-    resolver.lifetime = lifetime
+    resolver = _make_resolver(lifetime)
     try:
         answer = resolver.resolve(owner, dns.rdatatype.TXT, raise_on_no_answer=True)
     except dns.resolver.NXDOMAIN as exc:
-        return _from_exception(owner, "nxdomain", exc)
+        return _from_exception(owner, "nxdomain", exc, resolver)
     except dns.resolver.NoAnswer as exc:
-        return _from_exception(owner, "nodata", exc)
+        return _from_exception(owner, "nodata", exc, resolver)
     except dns.resolver.LifetimeTimeout as exc:
         return TxtLookupResult(qname=owner, status="temperror", error=str(exc))
     except dns.resolver.NoNameservers as exc:
@@ -67,14 +67,13 @@ def lookup_txt(qname: str, *, lifetime: float = 5.0) -> TxtLookupResult:
 
     response = answer.response
     ede_codes = _ede_codes(response)
-    dnssec = bool(response.flags & dns.flags.AD)
     records = [_concat_txt(rdata) for rdata in answer]
     cname, dname = _alias_flags(response)
     result = TxtLookupResult(
         qname=owner,
         status="ok",
         records=records,
-        dnssec=dnssec,
+        dnssec=False,
         ede_codes=ede_codes,
         cname=cname,
         dname=dname,
@@ -84,10 +83,40 @@ def lookup_txt(qname: str, *, lifetime: float = 5.0) -> TxtLookupResult:
     if result.unverifiable:
         result.status = "temperror"
         result.error = f"unverifiable DNS response (EDE {ede_codes})"
+        return result
+    return _apply_dnssec(result, response, owner, resolver)
+
+
+def _make_resolver(lifetime: float) -> dns.resolver.Resolver:
+    resolver = dns.resolver.Resolver()
+    resolver.use_edns(edns=0, ednsflags=dns.flags.DO)
+    resolver.lifetime = lifetime
+    # CD lets a validating stub return the raw RRsets so this process can
+    # check signatures itself instead of trusting the resolver AD bit.
+    if hasattr(resolver, "set_flags"):
+        resolver.set_flags(dns.flags.RD | dns.flags.CD)
+    return resolver
+
+
+def _apply_dnssec(
+    result: TxtLookupResult,
+    response: object,
+    owner: str,
+    resolver: dns.resolver.Resolver,
+) -> TxtLookupResult:
+    validation = authenticate_txt_response(response, owner, resolver_query(resolver))
+    if validation.bogus or validation.status == INDETERMINATE:
+        result.status = "temperror"
+        result.dnssec = False
+        result.error = validation.error or "DNSSEC validation failed"
+        return result
+    result.dnssec = validation.secure
     return result
 
 
-def _from_exception(qname: str, status: str, exc: Exception) -> TxtLookupResult:
+def _from_exception(
+    qname: str, status: str, exc: Exception, resolver: dns.resolver.Resolver
+) -> TxtLookupResult:
     response = None
     if hasattr(exc, "response"):
         try:
@@ -95,13 +124,12 @@ def _from_exception(qname: str, status: str, exc: Exception) -> TxtLookupResult:
         except Exception:
             response = None
     ede_codes = _ede_codes(response) if response is not None else []
-    dnssec = bool(response.flags & dns.flags.AD) if response is not None else False
     cname, dname = _alias_flags(response)
     rcode = "nxdomain" if status == "nxdomain" else "noerror" if status == "nodata" else status
     result = TxtLookupResult(
         qname=qname,
         status=status,
-        dnssec=dnssec,
+        dnssec=False,
         ede_codes=ede_codes,
         error=str(exc),
         cname=cname,
@@ -112,10 +140,14 @@ def _from_exception(qname: str, status: str, exc: Exception) -> TxtLookupResult:
     if result.unverifiable:
         result.status = "temperror"
         result.error = f"unverifiable DNS response (EDE {ede_codes})"
-    elif result.stale_nxdomain and status == "nxdomain":
+        return result
+    if result.stale_nxdomain and status == "nxdomain":
         result.status = "temperror"
         result.error = "stale NXDOMAIN (EDE 19) cannot corroborate absence"
-    return result
+        return result
+    if response is None:
+        return result
+    return _apply_dnssec(result, response, qname, resolver)
 
 
 def _ede_codes(response: object) -> list[int]:

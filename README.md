@@ -22,7 +22,7 @@ is not a production validator.
 ## Requirements
 
 - Python 3.10 or later
-- Runtime dependency: `dnspython>=2.6`
+- Runtime dependencies: `dnspython>=2.6`, `cryptography>=41`
 
 HTTP, TLS, JSON, CSV, and token generation use the Python standard library.
 
@@ -129,7 +129,8 @@ domkin domain-set verify example.com example.org --json
 Verification follows Section 6 of the draft:
 
 - Canonicalizes names (lowercase, IDNA A-labels, strip trailing dot).
-- Queries TXT with EDNS0 and the DO bit; reports DNSSEC via the AD flag.
+- Queries TXT with EDNS0 and the DO bit; reports DNSSEC only after local
+  validation of the RRSIG chain against the IANA root trust anchors.
 - Treats RFC 8914 EDE codes 4, 15, 16, 17, and 18 as `temperror`.
 - Concatenates multi-string TXT RDATA; ignores records that are not
   `v=domainset1`.
