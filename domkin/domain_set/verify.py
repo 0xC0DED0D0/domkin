@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import gzip
+import http.client
 import io
 import ipaddress
 import socket
@@ -594,16 +595,18 @@ def fetch_https(url: str) -> FetchResult:
     origin_host = parsed.hostname
     current = url
     context = ssl.create_default_context()
-    opener = urllib.request.build_opener(
-        urllib.request.HTTPSHandler(context=context),
-        _NoRedirect,
-    )
     for _ in range(MAX_REDIRECTS + 1):
-        check = _check_global_host(urlparse(current).hostname or "")
-        if check:
+        checked = _resolve_global_host(urlparse(current).hostname or "")
+        if isinstance(checked, str):
             return FetchResult(
-                url=url, status=None, kind="permerror", error=check, final_url=current
+                url=url, status=None, kind="permerror", error=checked, final_url=current
             )
+        # Connect to the address that passed the RFC 6890 check. urllib's default
+        # HTTPS handler would resolve the hostname again and could be rebound.
+        opener = urllib.request.build_opener(
+            _PinnedHTTPSHandler(checked[0], context),
+            _NoRedirect,
+        )
         request = urllib.request.Request(
             current,
             headers={"Accept": "application/json"},
@@ -702,6 +705,38 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):
+    """Open HTTPS connections to a previously checked address."""
+
+    def __init__(self, pinned_ip: str, context: ssl.SSLContext) -> None:
+        super().__init__(context=context)
+        self._pinned_ip = pinned_ip
+
+    def https_open(self, req: urllib.request.Request):  # noqa: ANN201
+        pinned_ip = self._pinned_ip
+
+        def connection_factory(host: str, **kwargs):  # noqa: ANN003, ANN202
+            return _PinnedHTTPSConnection(host, pinned_ip, **kwargs)
+
+        return self.do_open(connection_factory, req, context=self._context)
+
+
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    """Connect to a previously checked address while validating the certificate name."""
+
+    def __init__(self, host: str, pinned_ip: str, **kwargs):  # noqa: ANN003
+        super().__init__(host, **kwargs)
+        self._pinned_ip = pinned_ip
+
+    def connect(self) -> None:
+        if self._tunnel_host:
+            super().connect()
+            return
+        sock = socket.create_connection((self._pinned_ip, self.port), self.timeout)
+        context = self._context or ssl.create_default_context()
+        self.sock = context.wrap_socket(sock, server_hostname=self.host)
+
+
 def _digest_mismatch_publication(
     domain: str,
     record: DomainSetRecord,
@@ -729,13 +764,14 @@ def _http_status_kind(status: int) -> str:
     return "permerror"
 
 
-def _check_global_host(host: str) -> str | None:
+def _resolve_global_host(host: str) -> list[str] | str:
     if not host:
         return "missing host"
     try:
         infos = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
     except socket.gaierror as exc:
         return f"DNS resolution failed: {exc}"
+    addresses: list[str] = []
     for info in infos:
         addr = info[4][0]
         try:
@@ -744,7 +780,11 @@ def _check_global_host(host: str) -> str | None:
             return f"unrecognized address {addr}"
         if not ip.is_global:
             return f"address {addr} is not globally reachable"
-    return None
+        if addr not in addresses:
+            addresses.append(addr)
+    if not addresses:
+        return "host has no globally reachable address"
+    return addresses
 
 
 def _owner_name(domain: str) -> str:

@@ -1,11 +1,15 @@
 """Section 6 verification: authentication, EDE, expiry, fallback, attestation."""
 
 import gzip
+import io
+import socket
+import ssl
 from datetime import datetime, timezone
+from unittest.mock import patch
 
 from domkin.dnslookup import TxtLookupResult
 from domkin.domain_set.manifest import build_manifest, dumps_manifest, sha256_digest
-from domkin.domain_set.verify import FetchResult, Verifier, decode_http_body
+from domkin.domain_set.verify import FetchResult, Verifier, decode_http_body, fetch_https
 
 from tests.conftest import FakeFetch, FakeLookup, txt_ok
 
@@ -619,3 +623,162 @@ def test_malformed_domainset1_txt_is_permerror():
         [], pair=("example.com", "example.org")
     )
     assert report.links[0].result == "permerror"
+
+
+class _FakeTLSSock:
+    def __init__(self, payload: bytes) -> None:
+        self._r = io.BytesIO(payload)
+        self.sent = b""
+
+    def sendall(self, data: bytes) -> None:
+        self.sent += data
+
+    def send(self, data: bytes) -> int:
+        self.sent += data
+        return len(data)
+
+    def recv(self, n: int) -> bytes:
+        return self._r.read(n)
+
+    def makefile(self, mode: str = "r", buffering: int | None = None):
+        return self._r
+
+    def close(self) -> None:
+        return None
+
+    def settimeout(self, timeout: float | None) -> None:
+        return None
+
+
+def _addrinfo(addr: str, port: int = 443):
+    return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (addr, port))]
+
+
+def test_fetch_https_rejects_non_global_address_before_connect():
+    connects: list[tuple[str, int]] = []
+
+    def fake_gai(host, port, *args, **kwargs):
+        return _addrinfo("127.0.0.1", port or 443)
+
+    def fake_create_connection(address, timeout=None, source_address=None):
+        connects.append(address)
+        raise AssertionError("must not connect to a non-global address")
+
+    with (
+        patch("socket.getaddrinfo", fake_gai),
+        patch("socket.create_connection", fake_create_connection),
+    ):
+        result = fetch_https("https://internal.example/manifest")
+
+    assert result.kind == "permerror"
+    assert result.error == "address 127.0.0.1 is not globally reachable"
+    assert connects == []
+
+
+def test_fetch_https_pins_checked_address_against_dns_rebinding():
+    gai_calls = {"n": 0}
+    connects: list[tuple[str, int]] = []
+    wrapped: list[str | None] = []
+
+    def fake_gai(host, port, *args, **kwargs):
+        gai_calls["n"] += 1
+        addr = "8.8.8.8" if gai_calls["n"] == 1 else "127.0.0.1"
+        return _addrinfo(addr, port or 443)
+
+    def fake_create_connection(address, timeout=None, source_address=None):
+        connects.append(address)
+        return _FakeTLSSock(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+
+    def fake_wrap(self, sock, server_hostname=None):
+        wrapped.append(server_hostname)
+        return sock
+
+    with (
+        patch("socket.getaddrinfo", fake_gai),
+        patch("socket.create_connection", fake_create_connection),
+        patch.object(ssl.SSLContext, "wrap_socket", fake_wrap),
+    ):
+        result = fetch_https("https://rebind.attacker.example/manifest")
+
+    assert result.kind == "ok"
+    assert result.body == b"{}"
+    assert gai_calls["n"] == 1
+    assert connects == [("8.8.8.8", 443)]
+    assert wrapped == ["rebind.attacker.example"]
+
+
+def test_fetch_https_pins_checked_address_on_redirect_hop():
+    hosts = {"example.com": "8.8.8.8", "cdn.example.com": "1.1.1.1"}
+    sockets = {
+        ("8.8.8.8", 443): _FakeTLSSock(
+            b"HTTP/1.1 302 Found\r\n"
+            b"Location: https://cdn.example.com/manifest\r\n"
+            b"Content-Length: 0\r\nConnection: close\r\n\r\n"
+        ),
+        ("1.1.1.1", 443): _FakeTLSSock(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"
+        ),
+    }
+    connects: list[tuple[str, int]] = []
+    wrapped: list[str | None] = []
+    resolved: list[str] = []
+
+    def fake_gai(host, port, *args, **kwargs):
+        resolved.append(host)
+        return _addrinfo(hosts[host], port or 443)
+
+    def fake_create_connection(address, timeout=None, source_address=None):
+        connects.append(address)
+        return sockets[address]
+
+    def fake_wrap(self, sock, server_hostname=None):
+        wrapped.append(server_hostname)
+        return sock
+
+    with (
+        patch("socket.getaddrinfo", fake_gai),
+        patch("socket.create_connection", fake_create_connection),
+        patch.object(ssl.SSLContext, "wrap_socket", fake_wrap),
+    ):
+        result = fetch_https("https://example.com/manifest")
+
+    assert result.kind == "ok"
+    assert result.final_url == "https://cdn.example.com/manifest"
+    assert resolved == ["example.com", "cdn.example.com"]
+    assert connects == [("8.8.8.8", 443), ("1.1.1.1", 443)]
+    assert wrapped == ["example.com", "cdn.example.com"]
+
+
+def test_fetch_https_rejects_redirect_to_non_global_address():
+    sockets = {
+        ("8.8.8.8", 443): _FakeTLSSock(
+            b"HTTP/1.1 302 Found\r\n"
+            b"Location: https://internal.example.com/manifest\r\n"
+            b"Content-Length: 0\r\nConnection: close\r\n\r\n"
+        )
+    }
+    connects: list[tuple[str, int]] = []
+
+    def fake_gai(host, port, *args, **kwargs):
+        addr = "8.8.8.8" if host == "example.com" else "10.0.0.1"
+        return _addrinfo(addr, port or 443)
+
+    def fake_create_connection(address, timeout=None, source_address=None):
+        connects.append(address)
+        if address not in sockets:
+            raise AssertionError(f"must not connect to rebound address {address}")
+        return sockets[address]
+
+    def fake_wrap(self, sock, server_hostname=None):
+        return sock
+
+    with (
+        patch("socket.getaddrinfo", fake_gai),
+        patch("socket.create_connection", fake_create_connection),
+        patch.object(ssl.SSLContext, "wrap_socket", fake_wrap),
+    ):
+        result = fetch_https("https://example.com/manifest")
+
+    assert result.kind == "permerror"
+    assert result.error == "address 10.0.0.1 is not globally reachable"
+    assert connects == [("8.8.8.8", 443)]
