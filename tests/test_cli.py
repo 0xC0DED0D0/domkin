@@ -33,5 +33,5 @@ def test_cli_version(capsys):
         main(["--version"])
     except SystemExit as exc:
         assert exc.code == 0
-    assert __version__ == "0.2.1"
-    assert capsys.readouterr().out.strip() == "domkin 0.2.1"
+    assert __version__ == "0.2.2"
+    assert capsys.readouterr().out.strip() == "domkin 0.2.2"

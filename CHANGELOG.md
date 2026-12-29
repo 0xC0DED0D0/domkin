@@ -1,10 +1,11 @@
 # Changelog
 
-## Unreleased
+## 0.2.2 - 2026-12-29
 
-- Authenticate DNSSEC locally instead of trusting the AD flag from the
-  system stub resolver. Forged AD bits no longer produce DSDP `confirmed`
-  or DAC `authentication: dnssec`. Bogus signatures yield `temperror`.
+- Validate DNSSEC locally against embedded IANA root trust anchors instead
+  of trusting the stub resolver's AD bit. Forged AD bits no longer produce
+  DSDP `confirmed` or DAC `authentication: dnssec`. Bogus signatures yield
+  `temperror`. Requires `cryptography>=41`.
 - Validate DNSKEY RRsets only with trust-anchor or DS-matched keys, require
   authenticated denial proofs for missing DS or stripped RRSIGs, walk zone
   cuts label by label, and check CNAME negative answers against the
@@ -12,6 +13,8 @@
 - Preserve NXDOMAIN authority records, validate NSEC/NSEC3 against the
   signer zone, accept non-opt-out NSEC3 DS-absence proofs, and recognize
   NSEC empty-non-terminal NODATA proofs.
+- Pin DSDP HTTPS fetches and redirects to the RFC 6890-checked IP address
+  while preserving TLS hostname verification, preventing DNS rebinding.
 
 ## 0.2.1 - 2026-12-28
 
