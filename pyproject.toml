@@ -26,6 +26,7 @@ classifiers = [
 ]
 dependencies = [
     "dnspython>=2.6",
+    "cryptography>=41",
 ]
 
 [project.optional-dependencies]

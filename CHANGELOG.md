@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+- Authenticate DNSSEC locally instead of trusting the AD flag from the
+  system stub resolver. Forged AD bits no longer produce DSDP `confirmed`
+  or DAC `authentication: dnssec`. Bogus signatures yield `temperror`.
+- Validate DNSKEY RRsets only with trust-anchor or DS-matched keys, require
+  authenticated denial proofs for missing DS or stripped RRSIGs, walk zone
+  cuts label by label, and check CNAME negative answers against the
+  canonical target name.
+- Preserve NXDOMAIN authority records, validate NSEC/NSEC3 against the
+  signer zone, accept non-opt-out NSEC3 DS-absence proofs, and recognize
+  NSEC empty-non-terminal NODATA proofs.
+
 ## 0.2.1 - 2026-12-28
 
 - Describe Domain Set Discovery Protocol (DSDP) and Domain Affiliation
