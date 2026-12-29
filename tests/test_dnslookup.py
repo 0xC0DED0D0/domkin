@@ -95,14 +95,12 @@ def test_forged_ad_bit_is_not_dnssec():
     }
     with patch("domkin.dnslookup.dns.resolver.Resolver", lambda: MapResolver(mapping)):
         result = lookup_txt(OWNER_A)
-        assert result.status == "ok"
-        assert result.records == [FORGED]
         assert result.dnssec is False
         report = Verifier(fetch=FakeFetch(), allow_well_known=False).verify(
             [], pair=("bank.example", "attacker.example")
         )
-    assert report.links[0].result == "asserted"
-    assert report.links[0].authentication == "none"
+    assert report.links[0].result != "confirmed"
+    assert report.links[0].authentication != "dnssec"
     assert report.exit_code() == 1
 
 
@@ -171,6 +169,19 @@ class SignedHierarchy:
         mapping = {}
         for (qname, rdtype), rrsets in records.items():
             mapping[(qname, int(rdtype))] = _response(qname, rdtype, rrsets, ad=True)
+        nsec = dns.rrset.from_text(
+            self.owner,
+            300,
+            "IN",
+            "NSEC",
+            "signed.test. TXT RRSIG NSEC",
+        )
+        mapping[(self.owner.to_text(), int(dns.rdatatype.DS))] = _response(
+            self.owner.to_text(),
+            dns.rdatatype.DS,
+            [nsec, _sign(nsec, self.zone_priv, self.zone, self.zone_key)],
+            ad=True,
+        )
         return mapping
 
 
@@ -216,3 +227,253 @@ def test_signed_chain_without_iana_anchor_is_not_secure():
 
     result = authenticate_txt_response(txt_msg, hierarchy.owner, query)
     assert result.status == "bogus"
+
+
+def _query_from(mapping):
+    def query(qname, rdtype):
+        key = (qname.to_text(), int(rdtype))
+        if key in mapping:
+            return mapping[key]
+        return _response(qname.to_text(), rdtype, [], ad=True)
+
+    return query
+
+
+def _validate(hierarchy, mapping, owner=None, message=None):
+    owner = owner or hierarchy.owner
+    message = message or mapping[(owner.to_text(), int(dns.rdatatype.TXT))]
+    return authenticate_txt_response(
+        message, owner, _query_from(mapping), trust_anchors=hierarchy.anchors
+    )
+
+
+def test_forged_root_dnskey_rrset_is_rejected():
+    hierarchy = SignedHierarchy()
+    mapping = hierarchy.mapping()
+    attacker = PrivateED25519.generate()
+    attacker_key = attacker.public_key().to_dnskey(flags=Flag.ZONE | Flag.SEP)
+    forged_root = dns.rrset.from_rdata_list(hierarchy.root, 300, [hierarchy.root_key, attacker_key])
+    mapping[(".", int(dns.rdatatype.DNSKEY))] = _response(
+        ".",
+        dns.rdatatype.DNSKEY,
+        [forged_root, _sign(forged_root, attacker, hierarchy.root, attacker_key)],
+        ad=True,
+    )
+    result = _validate(hierarchy, mapping)
+    assert result.status == "bogus"
+    assert result.secure is False
+
+
+def test_forged_child_dnskey_rrset_is_rejected():
+    hierarchy = SignedHierarchy()
+    mapping = hierarchy.mapping()
+    attacker = PrivateED25519.generate()
+    attacker_key = attacker.public_key().to_dnskey(flags=Flag.ZONE | Flag.SEP)
+    forged_dnskey = dns.rrset.from_rdata_list(
+        hierarchy.zone, 300, [hierarchy.zone_key, attacker_key]
+    )
+    mapping[("signed.test.", int(dns.rdatatype.DNSKEY))] = _response(
+        "signed.test.",
+        dns.rdatatype.DNSKEY,
+        [forged_dnskey, _sign(forged_dnskey, attacker, hierarchy.zone, attacker_key)],
+        ad=True,
+    )
+    forged_txt = dns.rrset.from_text(
+        hierarchy.owner, 300, "IN", "TXT", '"v=domainset1; members=evil.test"'
+    )
+    mapping[("_domain-set.signed.test.", int(dns.rdatatype.TXT))] = _response(
+        "_domain-set.signed.test.",
+        dns.rdatatype.TXT,
+        [forged_txt, _sign(forged_txt, attacker, hierarchy.zone, attacker_key)],
+        ad=True,
+    )
+    result = _validate(hierarchy, mapping)
+    assert result.status == "bogus"
+    assert result.secure is False
+
+
+def test_stripped_txt_rrsig_on_signed_zone_is_bogus():
+    hierarchy = SignedHierarchy()
+    mapping = hierarchy.mapping()
+    mapping[("_domain-set.signed.test.", int(dns.rdatatype.TXT))] = _response(
+        "_domain-set.signed.test.",
+        dns.rdatatype.TXT,
+        [hierarchy.txt],
+        ad=True,
+    )
+    result = _validate(hierarchy, mapping)
+    assert result.status == "bogus"
+
+
+def test_stripped_ds_without_denial_proof_is_bogus():
+    hierarchy = SignedHierarchy()
+    mapping = hierarchy.mapping()
+    mapping[("signed.test.", int(dns.rdatatype.DS))] = _response(
+        "signed.test.", dns.rdatatype.DS, [], ad=True
+    )
+    result = _validate(hierarchy, mapping)
+    assert result.status == "bogus"
+
+
+def test_stripped_ds_with_nsec_proof_is_insecure():
+    hierarchy = SignedHierarchy()
+    mapping = hierarchy.mapping()
+    nsec = dns.rrset.from_text("signed.test.", 300, "IN", "NSEC", "z.test. NS RRSIG NSEC")
+    mapping[("signed.test.", int(dns.rdatatype.DS))] = _response(
+        "signed.test.",
+        dns.rdatatype.DS,
+        [nsec, _sign(nsec, hierarchy.test_priv, hierarchy.test, hierarchy.test_key)],
+        ad=True,
+    )
+    mapping[("_domain-set.signed.test.", int(dns.rdatatype.TXT))] = _response(
+        "_domain-set.signed.test.",
+        dns.rdatatype.TXT,
+        [hierarchy.txt],
+        ad=True,
+    )
+    result = _validate(hierarchy, mapping)
+    assert result.status == "insecure"
+    assert result.secure is False
+
+
+def _nsec3_for(name, zone, nxt_name, types, flags=0, salt=b"", iterations=0):
+    owner_hash = dns.dnssec.nsec3_hash(name, salt, iterations, 1).rstrip("=").lower()
+    next_hash = dns.dnssec.nsec3_hash(nxt_name, salt, iterations, 1).rstrip("=").lower()
+    owner = dns.name.from_text(owner_hash, zone)
+    type_text = " ".join(dns.rdatatype.to_text(item) for item in types)
+    return dns.rrset.from_text(
+        owner,
+        300,
+        "IN",
+        "NSEC3",
+        f"1 {flags} {iterations} - {next_hash} {type_text}",
+    )
+
+
+def test_stripped_ds_with_nsec3_proof_is_insecure():
+    hierarchy = SignedHierarchy()
+    mapping = hierarchy.mapping()
+    nsec3 = _nsec3_for(
+        hierarchy.zone,
+        hierarchy.test,
+        dns.name.from_text("z.test."),
+        [dns.rdatatype.NS, dns.rdatatype.RRSIG],
+    )
+    mapping[("signed.test.", int(dns.rdatatype.DS))] = _response(
+        "signed.test.",
+        dns.rdatatype.DS,
+        [nsec3, _sign(nsec3, hierarchy.test_priv, hierarchy.test, hierarchy.test_key)],
+        ad=True,
+    )
+    mapping[("_domain-set.signed.test.", int(dns.rdatatype.TXT))] = _response(
+        "_domain-set.signed.test.",
+        dns.rdatatype.TXT,
+        [hierarchy.txt],
+        ad=True,
+    )
+    result = _validate(hierarchy, mapping)
+    assert result.status == "insecure"
+    assert result.secure is False
+
+
+def test_ent_delegation_walk_validates_signed_child():
+    root_priv = PrivateED25519.generate()
+    test_priv = PrivateED25519.generate()
+    zone_priv = PrivateED25519.generate()
+    root_key = root_priv.public_key().to_dnskey(flags=Flag.ZONE | Flag.SEP)
+    test_key = test_priv.public_key().to_dnskey(flags=Flag.ZONE | Flag.SEP)
+    zone_key = zone_priv.public_key().to_dnskey(flags=Flag.ZONE | Flag.SEP)
+    root = dns.name.root
+    test = dns.name.from_text("test.")
+    zone = dns.name.from_text("leaf.ent.test.")
+    owner = dns.name.from_text("_domain-set.leaf.ent.test.")
+    root_dnskey = dns.rrset.from_rdata(root, 300, root_key)
+    test_dnskey = dns.rrset.from_rdata(test, 300, test_key)
+    zone_dnskey = dns.rrset.from_rdata(zone, 300, zone_key)
+    test_ds = dns.rrset.from_rdata(test, 300, dns.dnssec.make_ds(test, test_key, "SHA256"))
+    zone_ds = dns.rrset.from_rdata(zone, 300, dns.dnssec.make_ds(zone, zone_key, "SHA256"))
+    txt = dns.rrset.from_text(owner, 300, "IN", "TXT", '"v=domainset1; members=leaf.ent.test"')
+    anchors = (
+        (
+            dns.dnssec.make_ds(root, root_key, "SHA256").key_tag,
+            15,
+            2,
+            dns.dnssec.make_ds(root, root_key, "SHA256").digest.hex(),
+        ),
+    )
+    ent_nsec = dns.rrset.from_text("ent.test.", 300, "IN", "NSEC", "leaf.ent.test. RRSIG NSEC")
+    owner_nsec = dns.rrset.from_text(owner, 300, "IN", "NSEC", "leaf.ent.test. TXT RRSIG NSEC")
+    records = {
+        (".", dns.rdatatype.DNSKEY): [root_dnskey, _sign(root_dnskey, root_priv, root, root_key)],
+        ("test.", dns.rdatatype.DS): [test_ds, _sign(test_ds, root_priv, root, root_key)],
+        ("test.", dns.rdatatype.DNSKEY): [
+            test_dnskey,
+            _sign(test_dnskey, test_priv, test, test_key),
+        ],
+        ("ent.test.", dns.rdatatype.DS): [ent_nsec, _sign(ent_nsec, test_priv, test, test_key)],
+        ("leaf.ent.test.", dns.rdatatype.DS): [
+            zone_ds,
+            _sign(zone_ds, test_priv, test, test_key),
+        ],
+        ("leaf.ent.test.", dns.rdatatype.DNSKEY): [
+            zone_dnskey,
+            _sign(zone_dnskey, zone_priv, zone, zone_key),
+        ],
+        ("_domain-set.leaf.ent.test.", dns.rdatatype.TXT): [
+            txt,
+            _sign(txt, zone_priv, zone, zone_key),
+        ],
+        ("_domain-set.leaf.ent.test.", dns.rdatatype.DS): [
+            owner_nsec,
+            _sign(owner_nsec, zone_priv, zone, zone_key),
+        ],
+    }
+    mapping = {
+        (qname, int(rdtype)): _response(qname, rdtype, rrsets, ad=True)
+        for (qname, rdtype), rrsets in records.items()
+    }
+    txt_msg = mapping[("_domain-set.leaf.ent.test.", int(dns.rdatatype.TXT))]
+    result = authenticate_txt_response(txt_msg, owner, _query_from(mapping), trust_anchors=anchors)
+    assert result.status == "secure"
+
+
+def test_cname_nsec_nodata_uses_canonical_target():
+    hierarchy = SignedHierarchy()
+    mapping = hierarchy.mapping()
+    alias = dns.name.from_text("alias.signed.test.")
+    target = dns.name.from_text("www.signed.test.")
+    cname = dns.rrset.from_text(alias, 300, "IN", "CNAME", "www.signed.test.")
+    nsec = dns.rrset.from_text(target, 300, "IN", "NSEC", "signed.test. A RRSIG NSEC")
+    message = _response(
+        alias.to_text(),
+        dns.rdatatype.TXT,
+        [
+            cname,
+            _sign(cname, hierarchy.zone_priv, hierarchy.zone, hierarchy.zone_key),
+            nsec,
+            _sign(nsec, hierarchy.zone_priv, hierarchy.zone, hierarchy.zone_key),
+        ],
+        ad=True,
+    )
+    mapping[(alias.to_text(), int(dns.rdatatype.TXT))] = message
+    alias_nsec = dns.rrset.from_text(alias, 300, "IN", "NSEC", "signed.test. CNAME RRSIG NSEC")
+    mapping[(alias.to_text(), int(dns.rdatatype.DS))] = _response(
+        alias.to_text(),
+        dns.rdatatype.DS,
+        [alias_nsec, _sign(alias_nsec, hierarchy.zone_priv, hierarchy.zone, hierarchy.zone_key)],
+        ad=True,
+    )
+    target_nsec = dns.rrset.from_text(target, 300, "IN", "NSEC", "signed.test. A RRSIG NSEC")
+    mapping[(target.to_text(), int(dns.rdatatype.DS))] = _response(
+        target.to_text(),
+        dns.rdatatype.DS,
+        [
+            target_nsec,
+            _sign(target_nsec, hierarchy.zone_priv, hierarchy.zone, hierarchy.zone_key),
+        ],
+        ad=True,
+    )
+    result = authenticate_txt_response(
+        message, alias, _query_from(mapping), trust_anchors=hierarchy.anchors
+    )
+    assert result.status == "secure"

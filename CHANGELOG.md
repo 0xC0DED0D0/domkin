@@ -5,6 +5,10 @@
 - Authenticate DNSSEC locally instead of trusting the AD flag from the
   system stub resolver. Forged AD bits no longer produce DSDP `confirmed`
   or DAC `authentication: dnssec`. Bogus signatures yield `temperror`.
+- Validate DNSKEY RRsets only with trust-anchor or DS-matched keys, require
+  authenticated denial proofs for missing DS or stripped RRSIGs, walk zone
+  cuts label by label, and check CNAME negative answers against the
+  canonical target name.
 
 ## 0.2.1 - 2026-12-28
 

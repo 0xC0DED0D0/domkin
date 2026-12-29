@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 from collections.abc import Callable
 from dataclasses import dataclass
 
@@ -28,8 +29,14 @@ BOGUS = "bogus"
 INDETERMINATE = "indeterminate"
 
 QueryFn = Callable[[dns.name.Name, dns.rdatatype.RdataType], dns.message.Message]
-MAX_CHAIN = 16
+MAX_LABELS = 128
 MAX_CNAME = 8
+MAX_NSEC3_ITERATIONS = 150
+NSEC3_OPTOUT = 1
+
+_B32HEX_TO_NORMAL = bytes.maketrans(
+    b"0123456789ABCDEFGHIJKLMNOPQRSTUV", b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
+)
 
 
 class DnssecTempError(Exception):
@@ -48,6 +55,16 @@ class ValidationResult:
     @property
     def bogus(self) -> bool:
         return self.status == BOGUS
+
+
+@dataclass
+class _ZoneState:
+    zone: dns.name.Name
+    keys: dns.rrset.RRset | None
+
+    @property
+    def signed(self) -> bool:
+        return self.keys is not None
 
 
 def dnssec_available() -> bool:
@@ -74,9 +91,7 @@ def authenticate_txt_response(
     owner = qname if isinstance(qname, dns.name.Name) else dns.name.from_text(qname)
     validator = _Validator(query, trust_anchors or ROOT_TRUST_ANCHORS)
     try:
-        if response.rcode() == dns.rcode.NXDOMAIN or not _has_txt_answer(response, owner):
-            return validator.authenticate_denial(response, owner)
-        return validator.authenticate_positive(response, owner)
+        return validator.authenticate(response, owner)
     except DnssecTempError as exc:
         return ValidationResult(INDETERMINATE, str(exc))
     except _Bogus as exc:
@@ -130,59 +145,61 @@ class _Validator:
     ) -> None:
         self.query = query
         self.trust_anchors = trust_anchors
-        self._keys: dict[dns.name.Name, dns.rrset.RRset | None] = {}
+        self._zones: dict[dns.name.Name, _ZoneState] = {}
 
-    def authenticate_positive(
-        self, response: dns.message.Message, qname: dns.name.Name
-    ) -> ValidationResult:
+    def authenticate(self, response: dns.message.Message, qname: dns.name.Name) -> ValidationResult:
         current = qname
         seen: set[dns.name.Name] = set()
         for _ in range(MAX_CNAME):
             if current in seen:
                 raise _Bogus("CNAME loop")
             seen.add(current)
-            cname = _find_rrset(response, current, dns.rdatatype.CNAME)
             dname = _find_dname(response, current)
-            txt = _find_rrset(response, current, dns.rdatatype.TXT)
             if dname is not None:
-                # DNAME synthesis is uncommon for these owner names; fail closed.
                 self._validate_rrset(response, dname)
                 raise _Insecure()
+            cname = _find_rrset(response, current, dns.rdatatype.CNAME)
             if cname is not None:
                 self._validate_rrset(response, cname)
-                current = cname[0].target
+                current = _absolute_name(cname[0].target)
                 continue
-            if txt is None:
-                raise _Insecure()
-            self._validate_rrset(response, txt)
-            return ValidationResult(SECURE)
+            txt = _find_rrset(response, current, dns.rdatatype.TXT)
+            if txt is not None and response.rcode() == dns.rcode.NOERROR:
+                self._validate_rrset(response, txt)
+                return ValidationResult(SECURE)
+            return self.authenticate_denial(response, current)
         raise _Bogus("CNAME chain too long")
 
     def authenticate_denial(
         self, response: dns.message.Message, qname: dns.name.Name
     ) -> ValidationResult:
-        nsec_rrsets = [
-            rrset
-            for rrset in list(response.answer) + list(response.authority)
-            if rrset.rdtype == dns.rdatatype.NSEC
-        ]
-        if not nsec_rrsets:
-            # NSEC3 and unsigned denials are left unauthenticated.
-            if _section_has_rrsig(response):
-                soa = _find_soa(response, qname)
-                if soa is not None:
-                    self._validate_rrset(response, soa, section_hint=response.authority)
+        zone = self._zone_state(qname)
+        if not zone.signed:
             return ValidationResult(INSECURE)
-        for nsec in nsec_rrsets:
-            self._validate_rrset(response, nsec, section_hint=response.authority)
+        nsec_rrsets = _records_of_type(response, dns.rdatatype.NSEC)
+        nsec3_rrsets = _records_of_type(response, dns.rdatatype.NSEC3)
+        if not nsec_rrsets and not nsec3_rrsets:
+            raise _Bogus("signed zone returned a denial without NSEC or NSEC3")
+        for rrset in nsec_rrsets + nsec3_rrsets:
+            self._validate_rrset(response, rrset, section_hint=response.authority)
         soa = _find_soa(response, qname)
         if soa is not None:
             self._validate_rrset(response, soa, section_hint=response.authority)
-        if response.rcode() == dns.rcode.NXDOMAIN:
-            if not _nsec_proves_nxdomain(nsec_rrsets, qname):
-                raise _Bogus("NSEC records do not prove NXDOMAIN")
-        elif not _nsec_proves_nodata(nsec_rrsets, qname, dns.rdatatype.TXT):
-            raise _Bogus("NSEC records do not prove NODATA")
+        nxdomain = response.rcode() == dns.rcode.NXDOMAIN
+        if nsec_rrsets:
+            proved = (
+                _nsec_proves_nxdomain(nsec_rrsets, qname)
+                if nxdomain
+                else _nsec_proves_nodata(nsec_rrsets, qname, dns.rdatatype.TXT)
+            )
+        else:
+            proved = (
+                _nsec3_proves_nxdomain(nsec3_rrsets, qname, zone.zone)
+                if nxdomain
+                else _nsec3_proves_nodata(nsec3_rrsets, qname, dns.rdatatype.TXT, zone.zone)
+            )
+        if not proved:
+            raise _Bogus("NSEC/NSEC3 records do not prove the negative answer")
         return ValidationResult(SECURE)
 
     def _validate_rrset(
@@ -191,81 +208,106 @@ class _Validator:
         rrset: dns.rrset.RRset,
         section_hint: list | None = None,
     ) -> None:
+        zone = self._zone_state(rrset.name)
         rrsig = _find_rrsig(response, rrset.name, rrset.rdtype, section_hint)
+        if not zone.signed:
+            raise _Insecure()
         if rrsig is None:
-            raise _Insecure()
+            raise _Bogus(f"signed zone omitted RRSIG for {rrset.name}")
         signer = _signer_name(rrsig)
-        keys = self._authenticated_keys(signer)
-        if keys is None:
-            raise _Insecure()
+        if signer != zone.zone:
+            raise _Bogus(f"RRSIG signer {signer} is not the zone cut {zone.zone}")
         to_validate = _rrset_for_signature(rrset, rrsig)
         try:
-            dns.dnssec.validate(to_validate, rrsig, {signer: keys})
+            dns.dnssec.validate(to_validate, rrsig, {zone.zone: zone.keys})
         except dns.dnssec.ValidationFailure as exc:
             raise _Bogus(f"RRSIG validation failed for {rrset.name}") from exc
 
-    def _authenticated_keys(self, zone: dns.name.Name) -> dns.rrset.RRset | None:
-        zone = zone.canonicalize()
-        if zone in self._keys:
-            return self._keys[zone]
-        if len(self._keys) > MAX_CHAIN:
-            raise _Bogus("DNSSEC chain too long")
-        dnskey, dnskey_sig, _dnskey_msg = self._fetch_rrset(zone, dns.rdatatype.DNSKEY)
-        if dnskey is None:
-            self._keys[zone] = None
-            return None
-        if dnskey_sig is None:
-            raise _Bogus(f"DNSKEY RRset at {zone} is unsigned")
-        if zone == dns.name.root:
-            self._authenticate_root(dnskey, dnskey_sig)
-            self._keys[zone] = dnskey
-            return dnskey
-        parent = zone.parent()
-        parent_keys = self._authenticated_keys(parent)
-        if parent_keys is None:
-            self._keys[zone] = None
-            return None
-        ds, ds_sig, _ds_msg = self._fetch_rrset(zone, dns.rdatatype.DS)
-        if ds is None:
-            # Secure parent with no DS is an insecure delegation.
-            self._keys[zone] = None
-            return None
-        if ds_sig is None:
-            raise _Bogus(f"DS RRset at {zone} is unsigned")
-        try:
-            dns.dnssec.validate(ds, ds_sig, {parent: parent_keys})
-        except dns.dnssec.ValidationFailure as exc:
-            raise _Bogus(f"DS RRSIG validation failed for {zone}") from exc
-        matched = _keys_matching_ds(zone, dnskey, ds)
-        if not matched:
-            raise _Bogus(f"no DNSKEY at {zone} matches a DS record")
-        try:
-            dns.dnssec.validate(dnskey, dnskey_sig, {zone: dnskey})
-        except dns.dnssec.ValidationFailure as exc:
-            raise _Bogus(f"DNSKEY RRSIG validation failed for {zone}") from exc
-        self._keys[zone] = dnskey
-        return dnskey
+    def _zone_state(self, name: dns.name.Name) -> _ZoneState:
+        name = name.canonicalize()
+        state = self._root_state()
+        for candidate in _delegation_candidates(name):
+            cached = self._zones.get(candidate)
+            if cached is not None:
+                state = cached
+                continue
+            state = self._advance_zone(state, candidate)
+            self._zones[candidate] = state
+        return state
 
-    def _authenticate_root(self, dnskey: dns.rrset.RRset, dnskey_sig: dns.rrset.RRset) -> None:
-        matched = []
-        for key in dnskey:
-            if not isinstance(key, dns.rdtypes.dnskeybase.DNSKEYBase):
-                continue
-            if int(key.flags) & dns.rdtypes.dnskeybase.Flag.REVOKE:
-                continue
-            for tag, algorithm, digest_type, digest in self.trust_anchors:
-                if dns.dnssec.key_id(key) != tag or int(key.algorithm) != algorithm:
-                    continue
-                ds = dns.dnssec.make_ds(dns.name.root, key, digest_type, validating=True)
-                if ds.digest.hex().upper() == digest.upper():
-                    matched.append(key)
-                    break
+    def _root_state(self) -> _ZoneState:
+        cached = self._zones.get(dns.name.root)
+        if cached is not None:
+            return cached
+        dnskey, dnskey_sig, _msg = self._fetch_rrset(dns.name.root, dns.rdatatype.DNSKEY)
+        if dnskey is None or dnskey_sig is None:
+            raise _Bogus("root DNSKEY RRset is missing or unsigned")
+        matched = _keys_matching_trust_anchors(dnskey, self.trust_anchors)
         if not matched:
             raise _Bogus("root DNSKEY RRset does not match a trust anchor")
+        _validate_dnskey_rrset(dns.name.root, dnskey, dnskey_sig, matched)
+        state = _ZoneState(dns.name.root, dnskey)
+        self._zones[dns.name.root] = state
+        return state
+
+    def _advance_zone(self, parent: _ZoneState, candidate: dns.name.Name) -> _ZoneState:
+        ds, ds_sig, ds_msg = self._fetch_rrset(candidate, dns.rdatatype.DS)
+        if ds is None and _find_rrset(ds_msg, candidate, dns.rdatatype.CNAME) is not None:
+            # A CNAME owner is not a zone cut; DS queries may chase the alias.
+            return _ZoneState(parent.zone, parent.keys)
+        if ds is None:
+            if not parent.signed:
+                return _ZoneState(parent.zone, None)
+            kind = self._prove_no_ds(ds_msg, candidate, parent)
+            if kind == "delegation":
+                return _ZoneState(candidate, None)
+            return _ZoneState(parent.zone, parent.keys)
+        if not parent.signed:
+            return _ZoneState(candidate, None)
+        if ds_sig is None:
+            raise _Bogus(f"DS RRset at {candidate} is unsigned")
         try:
-            dns.dnssec.validate(dnskey, dnskey_sig, {dns.name.root: dnskey})
+            dns.dnssec.validate(ds, ds_sig, {parent.zone: parent.keys})
         except dns.dnssec.ValidationFailure as exc:
-            raise _Bogus("root DNSKEY RRSIG validation failed") from exc
+            raise _Bogus(f"DS RRSIG validation failed for {candidate}") from exc
+        dnskey, dnskey_sig, _msg = self._fetch_rrset(candidate, dns.rdatatype.DNSKEY)
+        if dnskey is None or dnskey_sig is None:
+            raise _Bogus(f"signed delegation {candidate} is missing DNSKEY")
+        matched = _keys_matching_ds(candidate, dnskey, ds)
+        if not matched:
+            raise _Bogus(f"no DNSKEY at {candidate} matches a DS record")
+        _validate_dnskey_rrset(candidate, dnskey, dnskey_sig, matched)
+        return _ZoneState(candidate, dnskey)
+
+    def _prove_no_ds(
+        self, response: dns.message.Message, candidate: dns.name.Name, parent: _ZoneState
+    ) -> str:
+        nsec_rrsets = _records_of_type(response, dns.rdatatype.NSEC)
+        nsec3_rrsets = _records_of_type(response, dns.rdatatype.NSEC3)
+        if not nsec_rrsets and not nsec3_rrsets:
+            raise _Bogus(f"missing DS at {candidate} without an authenticated denial proof")
+        for rrset in nsec_rrsets + nsec3_rrsets:
+            self._validate_parent_denial_rrset(response, rrset, parent)
+        if nsec_rrsets:
+            return _nsec_ds_absence(nsec_rrsets, candidate)
+        return _nsec3_ds_absence(nsec3_rrsets, candidate, parent.zone)
+
+    def _validate_parent_denial_rrset(
+        self,
+        response: dns.message.Message,
+        rrset: dns.rrset.RRset,
+        parent: _ZoneState,
+    ) -> None:
+        rrsig = _find_rrsig(response, rrset.name, rrset.rdtype)
+        if rrsig is None:
+            raise _Bogus(f"unsigned denial record at {rrset.name}")
+        signer = _signer_name(rrsig)
+        if signer != parent.zone:
+            raise _Bogus("denial proof is not signed by the parent zone")
+        try:
+            dns.dnssec.validate(rrset, rrsig, {parent.zone: parent.keys})
+        except dns.dnssec.ValidationFailure as exc:
+            raise _Bogus(f"denial proof validation failed for {rrset.name}") from exc
 
     def _fetch_rrset(
         self, qname: dns.name.Name, rdtype: dns.rdatatype.RdataType
@@ -278,6 +320,53 @@ class _Validator:
         return rrset, rrsig, response
 
 
+def _validate_dnskey_rrset(
+    zone: dns.name.Name,
+    dnskey: dns.rrset.RRset,
+    dnskey_sig: dns.rrset.RRset,
+    matched: list,
+) -> None:
+    trusted = dns.rrset.from_rdata_list(zone, dnskey.ttl, matched)
+    try:
+        dns.dnssec.validate(dnskey, dnskey_sig, {zone: trusted})
+    except dns.dnssec.ValidationFailure as exc:
+        raise _Bogus(f"DNSKEY RRSIG validation failed for {zone}") from exc
+
+
+def _keys_matching_trust_anchors(
+    dnskey: dns.rrset.RRset,
+    trust_anchors: tuple[tuple[int, int, int, str], ...],
+) -> list:
+    matched = []
+    for key in dnskey:
+        if not isinstance(key, dns.rdtypes.dnskeybase.DNSKEYBase):
+            continue
+        if int(key.flags) & dns.rdtypes.dnskeybase.Flag.REVOKE:
+            continue
+        for tag, algorithm, digest_type, digest in trust_anchors:
+            if dns.dnssec.key_id(key) != tag or int(key.algorithm) != algorithm:
+                continue
+            ds = dns.dnssec.make_ds(dns.name.root, key, digest_type, validating=True)
+            if ds.digest.hex().upper() == digest.upper():
+                matched.append(key)
+                break
+    return matched
+
+
+def _delegation_candidates(name: dns.name.Name) -> list[dns.name.Name]:
+    labels = list(name.canonicalize().labels)
+    if labels and labels[-1] == b"":
+        labels = labels[:-1]
+    if len(labels) > MAX_LABELS:
+        raise _Bogus("DNS name has too many labels")
+    candidates: list[dns.name.Name] = []
+    suffix = dns.name.root
+    for label in reversed(labels):
+        suffix = dns.name.Name((label,)) + suffix
+        candidates.append(suffix)
+    return candidates
+
+
 def _exception_response(exc: Exception) -> dns.message.Message | None:
     if hasattr(exc, "response"):
         try:
@@ -287,16 +376,21 @@ def _exception_response(exc: Exception) -> dns.message.Message | None:
     return None
 
 
-def _has_txt_answer(response: dns.message.Message, qname: dns.name.Name) -> bool:
-    current = qname
-    for _ in range(MAX_CNAME):
-        if _find_rrset(response, current, dns.rdatatype.TXT) is not None:
-            return True
-        cname = _find_rrset(response, current, dns.rdatatype.CNAME)
-        if cname is None:
-            return False
-        current = cname[0].target
-    return False
+def _absolute_name(name: dns.name.Name) -> dns.name.Name:
+    if name.is_absolute():
+        return name
+    return name.concatenate(dns.name.root)
+
+
+def _records_of_type(
+    response: dns.message.Message, rdtype: dns.rdatatype.RdataType
+) -> list[dns.rrset.RRset]:
+    found: list[dns.rrset.RRset] = []
+    for section in (response.answer, response.authority):
+        for rrset in section:
+            if rrset.rdtype == rdtype:
+                found.append(rrset)
+    return found
 
 
 def _find_rrset(
@@ -352,19 +446,8 @@ def _find_soa(response: dns.message.Message, qname: dns.name.Name) -> dns.rrset.
             return None
 
 
-def _section_has_rrsig(response: dns.message.Message) -> bool:
-    for sect in (response.answer, response.authority):
-        for rrset in sect:
-            if rrset.rdtype == dns.rdatatype.RRSIG:
-                return True
-    return False
-
-
 def _signer_name(rrsig: dns.rrset.RRset) -> dns.name.Name:
-    signer = rrsig[0].signer
-    if not signer.is_absolute():
-        signer = signer.concatenate(dns.name.root)
-    return signer.canonicalize()
+    return _absolute_name(rrsig[0].signer).canonicalize()
 
 
 def _rrset_for_signature(rrset: dns.rrset.RRset, rrsig: dns.rrset.RRset) -> dns.rrset.RRset:
@@ -401,8 +484,8 @@ def _keys_matching_ds(zone: dns.name.Name, dnskey: dns.rrset.RRset, ds: dns.rrse
     return matched
 
 
-def _nsec_types(nsec_rdata: object) -> set[int]:
-    windows = getattr(nsec_rdata, "windows", ())
+def _bitmap_types(rdata: object) -> set[int]:
+    windows = getattr(rdata, "windows", ())
     types: set[int] = set()
     bitmap = dns.rdtypes.util.Bitmap(windows)
     for window, octets in bitmap.windows:
@@ -444,8 +527,141 @@ def _nsec_proves_nodata(
         if rrset.name != qname:
             continue
         for rdata in rrset:
-            types = _nsec_types(rdata)
+            types = _bitmap_types(rdata)
             if rdtype in types or dns.rdatatype.CNAME in types:
                 return False
             return True
     return False
+
+
+def _nsec_ds_absence(nsec_rrsets: list[dns.rrset.RRset], candidate: dns.name.Name) -> str:
+    for rrset in nsec_rrsets:
+        if rrset.name != candidate:
+            continue
+        for rdata in rrset:
+            types = _bitmap_types(rdata)
+            if dns.rdatatype.DS in types:
+                raise _Bogus(f"NSEC at {candidate} claims a DS record")
+            if dns.rdatatype.NS in types and dns.rdatatype.SOA not in types:
+                return "delegation"
+            return "in-zone"
+    for rrset in nsec_rrsets:
+        for rdata in rrset:
+            if _nsec_covers(rrset.name, rdata.next, candidate):
+                return "in-zone"
+    raise _Bogus(f"NSEC records do not prove DS absence at {candidate}")
+
+
+def _nsec3_params(rrset: dns.rrset.RRset) -> object:
+    rdata = rrset[0]
+    if int(rdata.algorithm) != 1:
+        raise _Bogus("unsupported NSEC3 hash algorithm")
+    if int(rdata.iterations) > MAX_NSEC3_ITERATIONS:
+        raise _Bogus("NSEC3 iterations exceed validator limit")
+    return rdata
+
+
+def _nsec3_hash(name: dns.name.Name, nsec3: object) -> bytes:
+    encoded = dns.dnssec.nsec3_hash(name, nsec3.salt, int(nsec3.iterations), int(nsec3.algorithm))
+    return _b32hex_decode(encoded)
+
+
+def _nsec3_owner_hash(rrset: dns.rrset.RRset) -> bytes:
+    label = rrset.name[0]
+    if isinstance(label, bytes):
+        text = label.decode("ascii")
+    else:
+        text = str(label)
+    return _b32hex_decode(text)
+
+
+def _b32hex_decode(text: str) -> bytes:
+    cleaned = text.rstrip("=").upper().encode("ascii")
+    padded = cleaned + b"=" * ((8 - (len(cleaned) % 8)) % 8)
+    return base64.b32decode(padded.translate(_B32HEX_TO_NORMAL))
+
+
+def _nsec3_covers(owner_hash: bytes, next_hash: bytes, target: bytes) -> bool:
+    if owner_hash < next_hash:
+        return owner_hash < target < next_hash
+    return target > owner_hash or target < next_hash
+
+
+def _nsec3_proves_nodata(
+    nsec3_rrsets: list[dns.rrset.RRset],
+    qname: dns.name.Name,
+    rdtype: dns.rdatatype.RdataType,
+    zone: dns.name.Name,
+) -> bool:
+    for rrset in nsec3_rrsets:
+        nsec3 = _nsec3_params(rrset)
+        if _nsec3_owner_hash(rrset) != _nsec3_hash(qname, nsec3):
+            continue
+        types = _bitmap_types(nsec3)
+        if rdtype in types or dns.rdatatype.CNAME in types:
+            return False
+        return True
+    return False
+
+
+def _nsec3_proves_nxdomain(
+    nsec3_rrsets: list[dns.rrset.RRset], qname: dns.name.Name, zone: dns.name.Name
+) -> bool:
+    if not nsec3_rrsets:
+        return False
+    nsec3 = _nsec3_params(nsec3_rrsets[0])
+    closest = None
+    current = qname
+    while True:
+        digest = _nsec3_hash(current, nsec3)
+        if any(_nsec3_owner_hash(rrset) == digest for rrset in nsec3_rrsets):
+            closest = current
+            break
+        if current == zone:
+            break
+        try:
+            current = current.parent()
+        except dns.name.NoParent:
+            break
+    if closest is None or closest == qname:
+        return False
+    next_closer = qname
+    while next_closer.parent() != closest:
+        next_closer = next_closer.parent()
+    nc_hash = _nsec3_hash(next_closer, nsec3)
+    wildcard = dns.name.from_text("*", closest)
+    wc_hash = _nsec3_hash(wildcard, nsec3)
+    covered_nc = False
+    covered_wc = False
+    for rrset in nsec3_rrsets:
+        owner_hash = _nsec3_owner_hash(rrset)
+        next_hash = rrset[0].next
+        if _nsec3_covers(owner_hash, next_hash, nc_hash):
+            covered_nc = True
+        if _nsec3_covers(owner_hash, next_hash, wc_hash):
+            covered_wc = True
+    return covered_nc and covered_wc
+
+
+def _nsec3_ds_absence(
+    nsec3_rrsets: list[dns.rrset.RRset], candidate: dns.name.Name, zone: dns.name.Name
+) -> str:
+    for rrset in nsec3_rrsets:
+        nsec3 = _nsec3_params(rrset)
+        if _nsec3_owner_hash(rrset) != _nsec3_hash(candidate, nsec3):
+            continue
+        types = _bitmap_types(nsec3)
+        if dns.rdatatype.DS in types:
+            raise _Bogus(f"NSEC3 at {candidate} claims a DS record")
+        if dns.rdatatype.NS in types and dns.rdatatype.SOA not in types:
+            return "delegation"
+        return "in-zone"
+    # Opt-out coverage of the next closer name proves an insecure delegation.
+    nsec3 = _nsec3_params(nsec3_rrsets[0])
+    target = _nsec3_hash(candidate, nsec3)
+    for rrset in nsec3_rrsets:
+        if int(rrset[0].flags) & NSEC3_OPTOUT and _nsec3_covers(
+            _nsec3_owner_hash(rrset), rrset[0].next, target
+        ):
+            return "delegation"
+    raise _Bogus(f"NSEC3 records do not prove DS absence at {candidate}")
