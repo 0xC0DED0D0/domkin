@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.3 - 2026-12-30
+
+- Declare the MIT license as a PEP 639 SPDX expression with
+  `license-files = ["LICENSE"]`, drop the deprecated `License ::`
+  classifier, and require `setuptools>=77.0.0` to build.
+
 ## 0.2.2 - 2026-12-29
 
 - Validate DNSSEC locally against embedded IANA root trust anchors instead
